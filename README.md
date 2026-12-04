@@ -1,0 +1,64 @@
+# wisp — animated kaleidoscope for the Waveshare ESP32-S3-Touch-LCD-2.1
+
+Draws a full-resolution (480×480) morphing kaleidoscope on the round ST7701 panel.
+The frame rate is locked to the panel refresh, about 58 fps.
+
+## Touch
+On its own the kaleidoscope drifts calmly. Touching the screen whips it up:
+- resting a finger speeds it up a little
+- rubbing or swiping makes the shapes morph faster and the colours change every fraction of a second
+
+When you let go it eases back over about a second. Finger speed drives an "energy" value that speeds up two animation clocks, one for the shapes and one for the palette. Both clocks change speed smoothly, so the image never jumps. Tuning values are at the top of `stir.h`.
+
+**Turning the rim.** Put a finger near the edge (outer ~45% of the radius) and slide it around the screen, and the pattern turns with it like a dial. The outer rings follow the finger directly and the middle lags behind, so the mandala twists into a swirl and then untwists as the centre catches up. Flick and let go, and it keeps spinning and coasts to a stop. While you turn the rim, the colours stay mostly calm so the rotation is easy to see. Tuning values are at the top of `spin.h`.
+
+Only one quadrant is rendered and mirrored by the display. Because of that, the rotation is mirrored too: the X and Y axes act as kaleidoscope mirrors. The direction follows the quadrant your finger is in, so the pattern under your finger always moves with it.
+
+## Files
+| File | Purpose |
+|---|---|
+| `wisp.ino` | Setup and the dual-core render loop. Prints fps and render time to Serial every 2 s |
+| `kaleido.h` | Portable renderer (fixed-point, table driven). Renders one 240×240 quadrant |
+| `kaleido.cpp` | The per-pixel inner loop, kept in IRAM on the ESP32 |
+| `stir.h` | Touch interaction: rubbing/swiping speeds up the animation (portable) |
+| `spin.h` | Touch interaction: dragging around the rim turns and twists the pattern (portable) |
+| `board.h/.cpp` | Display driver: TCA9554 IO expander, ST7701 init over 9-bit SPI, RGB panel in bounce-buffer (`no_fb`) mode |
+| `tools/preview.cpp`, `tools/make_preview.py` | Host preview: renders the same code on your Mac to an mp4 |
+
+## How it works
+- **Quadrant mirroring:** every fold count is even, so the image is mirror-symmetric about both axes. Only one 240×240 quadrant (115 KB) is rendered per frame.
+- **Scan-out:** the RGB panel runs without a framebuffer. The bounce-buffer ISR builds each 480-px line by mirroring the quadrant, reading from internal SRAM, so no PSRAM bandwidth is used.
+- **Tear-free:** the quadrant is double-buffered and swapped at vsync.
+- **Dual core:** both cores render rows in parallel.
+- **Vsync-locked time:** animation time comes from the refresh counter, so motion stays smooth.
+
+## Arduino IDE settings
+- Board: **ESP32S3 Dev Module** (esp32 core 3.x/4.x)
+- PSRAM: **OPI PSRAM**
+- Flash Size: **16MB**
+- Partition: any 16MB scheme (e.g. *3MB APP/9.9MB FATFS*)
+- CPU: **240 MHz**
+- USB CDC On Boot: **Disabled** (the USB port is a CH343 USB-UART bridge; Serial at 115200)
+
+To build and flash from the command line:
+```sh
+arduino-cli compile --fqbn esp32:esp32:esp32s3:PSRAM=opi,FlashSize=16M,CDCOnBoot=default,PartitionScheme=app3M_fat9M_16MB,CPUFreq=240 .
+arduino-cli upload  --fqbn esp32:esp32:esp32s3:PSRAM=opi,FlashSize=16M,CDCOnBoot=default,PartitionScheme=app3M_fat9M_16MB,CPUFreq=240 -p /dev/cu.usbmodemXXXX .
+```
+
+## Tweaking (`kaleido.h`)
+- `speed`: global animation speed multiplier
+- `sceneSeconds`: time between symmetry (fold) changes
+- `paletteSeconds`: time between palette changes
+- `FOLDS[]`: fold sequence. Values **must be even**
+- palette table in `buildPalette()`
+- `PCLK_HZ` in `board.h`: panel pixel clock (16 MHz gives about 58 Hz). Lower it if you see flicker or shifting.
+
+## Host preview
+Requires Python with `opencv-python-headless` and `numpy`.
+```sh
+cd tools
+clang++ -O2 -std=c++17 preview.cpp -o /tmp/kpreview
+/tmp/kpreview 40 30 | python3 make_preview.py out/preview 30       # 40 s at 30 fps
+/tmp/kpreview 30 30 0 1 | python3 make_preview.py out/touch 30     # scripted finger (rub, taps, swipes, rim turn 21-25 s, flick 26.5 s)
+```

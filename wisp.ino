@@ -1,0 +1,167 @@
+// wisp - animated kaleidoscope for the Waveshare ESP32-S3-Touch-LCD-2.1
+//
+// Arduino IDE settings (Tools menu):
+//   Board:            ESP32S3 Dev Module
+//   PSRAM:            OPI PSRAM
+//   Flash Size:       16MB (128Mb)
+//   CPU Frequency:    240MHz
+//   USB CDC On Boot:  Disabled  (Serial log goes via the CH343 USB-UART port)
+//
+// Files:
+//   kaleido.h   the renderer (portable; also used by tools/preview.cpp)
+//   stir.h      touch: rub / swipe to speed the animation up
+//   spin.h      touch: drag around the rim to turn (and twist) the pattern
+//   board.*     display bring-up and tear-free scan-out
+//
+// Rendering is split across both CPU cores. Each frame is rendered at 480x480
+// (one quadrant computed, mirrored by the scan-out) and shown in sync with the
+// ~58.5 Hz panel refresh.
+#include <Arduino.h>
+#include <atomic>
+#include "esp_heap_caps.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+
+#include "board.h"
+#include "kaleido.h"
+#include "stir.h"
+#include "spin.h"
+
+static kaleido::Renderer R;
+static kaleido::Stir     S;     // touch interaction (rub / swipe to whip it up)
+static kaleido::Spin     W;     // touch interaction (drag around the rim to turn it)
+static volatile bool     s_touchOk = false;
+
+static TaskHandle_t      s_workerTask = nullptr;
+static SemaphoreHandle_t s_workerDone = nullptr;
+static uint16_t* volatile s_target = nullptr;
+static volatile double    s_paletteT = 0;
+enum : uint32_t { JOB_PALETTE = 1, JOB_RENDER = 2 };
+static std::atomic<int>  s_nextRow{0};
+
+// stats (written by render task, read by loop)
+static volatile uint32_t s_frames = 0;
+static volatile uint32_t s_renderUsAccum = 0;
+static volatile uint32_t s_prepUsAccum = 0;
+
+static void renderRows(uint16_t* buf) {
+  int y;
+  while ((y = s_nextRow.fetch_add(1, std::memory_order_relaxed)) < kaleido::QW) R.renderRow(buf, y);
+}
+
+// Core 0: builds the palette and helps render each frame.
+static void workerTask(void*) {
+  for (;;) {
+    uint32_t job = 0;
+    xTaskNotifyWait(0, 0xFFFFFFFF, &job, portMAX_DELAY);
+    if (job == JOB_PALETTE) R.preparePalette(s_paletteT);
+    else                    renderRows(s_target);
+    xSemaphoreGive(s_workerDone);
+  }
+}
+
+// Core 1: prepares, renders (with the worker) and presents frames.
+static void renderTask(void*) {
+  const double period = board::refreshPeriod();
+  uint32_t lastTarget = board::refreshCount();
+  for (;;) {
+    uint32_t t0 = micros();
+    // Advance the animation clocks to the refresh this frame will appear on, so
+    // motion stays perfectly even (touch energy changes the clock speed).
+    uint32_t target = board::refreshCount() + 1;
+    const double dt = (double)(int32_t)(target - lastTarget) * period;
+    S.advance(dt);
+    W.advance((float)dt);
+    R.setRotation(W.inner(), W.outer());
+    lastTarget = target;
+    s_paletteT = S.paletteTime();
+    xTaskNotify(s_workerTask, JOB_PALETTE, eSetValueWithOverwrite);
+    R.prepareShape(S.shapeTime());
+    xSemaphoreTake(s_workerDone, portMAX_DELAY);
+    s_prepUsAccum = s_prepUsAccum + (micros() - t0);
+
+    uint16_t* back = board::backBuffer();
+    s_target = back;
+    s_nextRow.store(0, std::memory_order_release);
+    xTaskNotify(s_workerTask, JOB_RENDER, eSetValueWithOverwrite);
+    renderRows(back);
+    xSemaphoreTake(s_workerDone, portMAX_DELAY);
+
+    s_renderUsAccum = s_renderUsAccum + (micros() - t0);
+    board::present();
+    s_frames = s_frames + 1;
+  }
+}
+
+// Polls the touch controller at 100 Hz and feeds the stir and spin models.
+static void touchTask(void*) {
+  TickType_t last = xTaskGetTickCount();
+  uint32_t prevUs = micros();
+  for (;;) {
+    vTaskDelayUntil(&last, pdMS_TO_TICKS(10));
+    int x = 0, y = 0;
+    bool down = board::touchRead(x, y);
+    uint32_t now = micros();
+    const float dt = (now - prevUs) * 1e-6f;
+    W.touch(dt, down, (float)x, (float)y);
+    S.touch(dt, down, (float)x, (float)y, W.grabbing());
+    prevUs = now;
+  }
+}
+
+static void* geometryAlloc(size_t bytes) {
+  // Prefer fast internal SRAM if there's plenty left, otherwise PSRAM (read sequentially, so still quick).
+  if (heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) > bytes + 48 * 1024) {
+    void* p = heap_caps_malloc(bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (p) return p;
+  }
+  return heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM);
+}
+
+void setup() {
+  Serial.begin(115200);
+  for (uint32_t t0 = millis(); !Serial && millis() - t0 < 3000;) delay(10);
+  delay(1500);  // give the host time to (re)open the port
+  Serial.println("\nwisp: kaleidoscope starting");
+
+  if (!board::begin(100)) {
+    Serial.println("Display init failed");
+    for (;;) delay(1000);
+  }
+  if (!R.begin(geometryAlloc)) {
+    Serial.println("Out of memory for geometry table");
+    for (;;) delay(1000);
+  }
+  Serial.printf("geometry table: %u bytes, free internal: %u, free PSRAM: %u\n",
+                (unsigned)R.geometryBytes(),
+                (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+  Serial.printf("panel refresh: %.2f Hz\n", 1.0f / board::refreshPeriod());
+
+  s_touchOk = board::touchBegin();
+  if (!s_touchOk) Serial.println("Touch controller not found (animation still runs)");
+
+  s_workerDone = xSemaphoreCreateBinary();
+  xTaskCreatePinnedToCore(workerTask, "kworker", 4096, nullptr, 10, &s_workerTask, 0);
+  xTaskCreatePinnedToCore(renderTask, "krender", 6144, nullptr, 10, nullptr, 1);
+  if (s_touchOk) xTaskCreatePinnedToCore(touchTask, "ktouch", 4096, nullptr, 5, nullptr, 0);
+}
+
+void loop() {
+  static uint32_t lastMs = 0, lastFrames = 0, lastUs = 0, lastPrep = 0;
+  delay(2000);
+  uint32_t now = millis();
+  uint32_t f = s_frames, us = s_renderUsAccum, pu = s_prepUsAccum;
+  uint32_t df = f - lastFrames;
+  if (df) {
+    Serial.printf("fps: %.1f  render: %.2f ms/frame (prepare %.2f)  folds: %d\n",
+                  df * 1000.0f / (now - lastMs), (us - lastUs) / 1000.0f / df,
+                  (pu - lastPrep) / 1000.0f / df, R.foldCount());
+    Serial.printf("  touch energy: %.2f  rim: %.2f rad (twist %.2f)%s\n", S.energy(), W.outer(),
+                  W.outer() - W.inner(), W.grabbing() ? "  [turning]" : "");
+  } else {
+    Serial.printf("no frames yet (refresh count %u)\n", (unsigned)board::refreshCount());
+  }
+  lastMs = now; lastFrames = f; lastUs = us; lastPrep = pu;
+}
