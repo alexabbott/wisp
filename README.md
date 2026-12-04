@@ -14,6 +14,8 @@ When you let go it eases back over about a second. Finger speed drives an "energ
 
 Only one quadrant is rendered and mirrored by the display. Because of that, the rotation is mirrored too: the X and Y axes act as kaleidoscope mirrors. The direction follows the quadrant your finger is in, so the pattern under your finger always moves with it.
 
+**Drag to stretch.** Drag a finger across the screen, starting anywhere inside the rim zone, and the pattern under it is pulled along behind the finger. The shapes there stretch out into teardrops and streaks. Nothing happens to a finger that is resting still: the stretch exists only while the finger moves and relaxes when it stops or lifts. Unlike everything else, the stretch is not mirrored. Only the area under the finger changes. A touch that starts near the rim turns the pattern instead. The stretched area grows with drag speed (radius 36–60 px) so the frame rate stays at 58.5 fps. Tuning values are at the top of `stretch.h`.
+
 ## Files
 | File | Purpose |
 |---|---|
@@ -22,12 +24,14 @@ Only one quadrant is rendered and mirrored by the display. Because of that, the 
 | `kaleido.cpp` | The per-pixel inner loop, kept in IRAM on the ESP32 |
 | `stir.h` | Touch interaction: rubbing/swiping speeds up the animation (portable) |
 | `spin.h` | Touch interaction: dragging around the rim turns and twists the pattern (portable) |
+| `stretch.h`, `stretch.cpp` | Touch interaction: dragging stretches the pattern under the finger. The resampling loop is in IRAM (portable) |
 | `board.h/.cpp` | Display driver: TCA9554 IO expander, ST7701 init over 9-bit SPI, RGB panel in bounce-buffer (`no_fb`) mode |
 | `tools/preview.cpp`, `tools/make_preview.py` | Host preview: renders the same code on your Mac to an mp4 |
 
 ## How it works
 - **Quadrant mirroring:** every fold count is even, so the image is mirror-symmetric about both axes. Only one 240×240 quadrant (115 KB) is rendered per frame.
 - **Scan-out:** the RGB panel runs without a framebuffer. The bounce-buffer ISR builds each 480-px line by mirroring the quadrant, reading from internal SRAM, so no PSRAM bandwidth is used.
+- **Stretch overlay:** while you stretch, both cores resample a small disc around the finger out of the finished quadrant. They use a coarse displacement grid with bilinear filtering where the content is stretched and nearest-pixel elsewhere. The result goes into a PSRAM patch (`board::backPatch()`, plus per-row spans), and the ISR copies the patch over the mirrored lines at its real, unmirrored position. The patch is double-buffered with the quadrant.
 - **Tear-free:** the quadrant is double-buffered and swapped at vsync.
 - **Dual core:** both cores render rows in parallel.
 - **Vsync-locked time:** animation time comes from the refresh counter, so motion stays smooth.
@@ -60,5 +64,5 @@ Requires Python with `opencv-python-headless` and `numpy`.
 cd tools
 clang++ -O2 -std=c++17 preview.cpp -o /tmp/kpreview
 /tmp/kpreview 40 30 | python3 make_preview.py out/preview 30       # 40 s at 30 fps
-/tmp/kpreview 30 30 0 1 | python3 make_preview.py out/touch 30     # scripted finger (rub, taps, swipes, rim turn 21-25 s, flick 26.5 s)
+/tmp/kpreview 36 30 0 1 | python3 make_preview.py out/touch 30     # scripted finger (rub, taps, swipes, rim turn 21-25 s, flick 26.5 s, stretch 28-35.5 s)
 ```

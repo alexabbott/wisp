@@ -11,6 +11,7 @@
 //   kaleido.h   the renderer (portable; also used by tools/preview.cpp)
 //   stir.h      touch: rub / swipe to speed the animation up
 //   spin.h      touch: drag around the rim to turn (and twist) the pattern
+//   stretch.h   touch: drag inside the screen to stretch the pattern under the finger
 //   board.*     display bring-up and tear-free scan-out
 //
 // Rendering is split across both CPU cores. Each frame is rendered at 480x480
@@ -27,17 +28,22 @@
 #include "kaleido.h"
 #include "stir.h"
 #include "spin.h"
+#include "stretch.h"
 
 static kaleido::Renderer R;
 static kaleido::Stir     S;     // touch interaction (rub / swipe to whip it up)
 static kaleido::Spin     W;     // touch interaction (drag around the rim to turn it)
+static kaleido::Stretch  T;     // touch interaction (drag inside to stretch it)
+static kaleido::StretchWarp X;  // resamples the stretched patch
 static volatile bool     s_touchOk = false;
 
 static TaskHandle_t      s_workerTask = nullptr;
 static SemaphoreHandle_t s_workerDone = nullptr;
 static uint16_t* volatile s_target = nullptr;
 static volatile double    s_paletteT = 0;
-enum : uint32_t { JOB_PALETTE = 1, JOB_RENDER = 2 };
+static uint16_t* volatile s_patch = nullptr;
+static int16_t* volatile s_patchSpans = nullptr;
+enum : uint32_t { JOB_PALETTE = 1, JOB_RENDER = 2, JOB_STRETCH = 3 };
 static std::atomic<int>  s_nextRow{0};
 
 // stats (written by render task, read by loop)
@@ -50,12 +56,22 @@ static void renderRows(uint16_t* buf) {
   while ((y = s_nextRow.fetch_add(1, std::memory_order_relaxed)) < kaleido::QW) R.renderRow(buf, y);
 }
 
+static void stretchRows() {
+  const uint16_t* quad = s_target;
+  uint16_t* patch = s_patch;
+  int16_t* const s_spans = s_patchSpans;
+  const int h = X.height();
+  int y;
+  while ((y = s_nextRow.fetch_add(1, std::memory_order_relaxed)) < h) X.renderRow(quad, patch, s_spans + 2 * y, y);
+}
+
 // Core 0: builds the palette and helps render each frame.
 static void workerTask(void*) {
   for (;;) {
     uint32_t job = 0;
     xTaskNotifyWait(0, 0xFFFFFFFF, &job, portMAX_DELAY);
     if (job == JOB_PALETTE) R.preparePalette(s_paletteT);
+    else if (job == JOB_STRETCH) stretchRows();
     else                    renderRows(s_target);
     xSemaphoreGive(s_workerDone);
   }
@@ -74,6 +90,10 @@ static void renderTask(void*) {
     S.advance(dt);
     W.advance((float)dt);
     R.setRotation(W.inner(), W.outer());
+    T.advance((float)dt);
+    float px, py;
+    T.pull(px, py);
+    const bool stretching = board::backPatch() && X.prepare(T.centreX(), T.centreY(), px, py, T.radiusFor(px, py));
     lastTarget = target;
     s_paletteT = S.paletteTime();
     xTaskNotify(s_workerTask, JOB_PALETTE, eSetValueWithOverwrite);
@@ -88,13 +108,25 @@ static void renderTask(void*) {
     renderRows(back);
     xSemaphoreTake(s_workerDone, portMAX_DELAY);
 
+    if (stretching) {  // resample the stretched patch out of the finished quadrant
+      s_patch = board::backPatch();
+      s_patchSpans = board::backPatchSpans();
+      s_nextRow.store(0, std::memory_order_release);
+      xTaskNotify(s_workerTask, JOB_STRETCH, eSetValueWithOverwrite);
+      stretchRows();
+      xSemaphoreTake(s_workerDone, portMAX_DELAY);
+      board::setBackPatch(X.x0(), X.y0(), X.width(), X.height());
+    } else {
+      board::setBackPatch(0, 0, 0, 0);
+    }
+
     s_renderUsAccum = s_renderUsAccum + (micros() - t0);
     board::present();
     s_frames = s_frames + 1;
   }
 }
 
-// Polls the touch controller at 100 Hz and feeds the stir and spin models.
+// Polls the touch controller at 100 Hz and feeds the stir, spin and stretch models.
 static void touchTask(void*) {
   TickType_t last = xTaskGetTickCount();
   uint32_t prevUs = micros();
@@ -105,6 +137,7 @@ static void touchTask(void*) {
     uint32_t now = micros();
     const float dt = (now - prevUs) * 1e-6f;
     W.touch(dt, down, (float)x, (float)y);
+    T.touch(dt, down, (float)x, (float)y);
     S.touch(dt, down, (float)x, (float)y, W.grabbing());
     prevUs = now;
   }
@@ -158,8 +191,8 @@ void loop() {
     Serial.printf("fps: %.1f  render: %.2f ms/frame (prepare %.2f)  folds: %d\n",
                   df * 1000.0f / (now - lastMs), (us - lastUs) / 1000.0f / df,
                   (pu - lastPrep) / 1000.0f / df, R.foldCount());
-    Serial.printf("  touch energy: %.2f  rim: %.2f rad (twist %.2f)%s\n", S.energy(), W.outer(),
-                  W.outer() - W.inner(), W.grabbing() ? "  [turning]" : "");
+    Serial.printf("  touch energy: %.2f  rim: %.2f rad (twist %.2f)%s%s\n", S.energy(), W.outer(),
+                  W.outer() - W.inner(), W.grabbing() ? "  [turning]" : "", T.dragging() ? "  [stretching]" : "");
   } else {
     Serial.printf("no frames yet (refresh count %u)\n", (unsigned)board::refreshCount());
   }

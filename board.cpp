@@ -156,6 +156,10 @@ static volatile int s_pending = -1;   // buffer waiting to be shown at next fram
 static int s_back = 1;                // buffer the app draws into
 static volatile uint32_t s_refresh = 0;
 static TaskHandle_t s_presentTask = nullptr;
+struct PatchRect { int16_t x0, y0, w, h; };
+static uint16_t* s_patch[2] = {nullptr, nullptr};  // in PSRAM
+static PatchRect s_patchRect[2] = {};              // h == 0: no patch
+static int16_t s_patchSpan[2][PATCH_MAX * 2];      // shown part of each patch row (internal RAM)
 
 static bool IRAM_ATTR onBounceEmpty(esp_lcd_panel_handle_t, void* bounceBuf, int posPx, int lenBytes, void*) {
   BaseType_t woken = pdFALSE;
@@ -169,6 +173,8 @@ static bool IRAM_ATTR onBounceEmpty(esp_lcd_panel_handle_t, void* bounceBuf, int
     }
   }
   const uint16_t* q = s_quad[s_front];
+  const PatchRect pr = s_patchRect[s_front];
+  const uint16_t* patch = s_patch[s_front];
   uint32_t* dst = (uint32_t*)bounceBuf;
   int y = posPx / W;
   int lines = lenBytes / (W * 2);
@@ -185,12 +191,34 @@ static bool IRAM_ATTR onBounceEmpty(esp_lcd_panel_handle_t, void* bounceBuf, int
     for (int k = 0; k < QW / 2; k += 4) {
       d2[k] = row[k]; d2[k + 1] = row[k + 1]; d2[k + 2] = row[k + 2]; d2[k + 3] = row[k + 3];
     }
+    // unmirrored patch on top
+    const int py = y - pr.y0;
+    if ((unsigned)py < (unsigned)pr.h) {
+      const int16_t* sp = s_patchSpan[s_front] + 2 * py;
+      const uint16_t* src = patch + py * PATCH_MAX;
+      uint16_t* d = (uint16_t*)dst + pr.x0;
+      if (sp[1] > sp[0]) memcpy(d + sp[0], src + sp[0], (sp[1] - sp[0]) * sizeof(uint16_t));
+    }
     dst += W / 2;
   }
   return woken == pdTRUE;
 }
 
 uint16_t* backBuffer() { return s_quad[s_back]; }
+uint16_t* backPatch() { return s_patch[s_back]; }
+int16_t* backPatchSpans() { return s_patchSpan[s_back]; }
+
+void setBackPatch(int x0, int y0, int w, int h) {
+  if (!s_patch[s_back] || w <= 0 || h <= 0) { s_patchRect[s_back] = {0, 0, 0, 0}; return; }
+  if (x0 < 0) { w += x0; x0 = 0; }
+  if (y0 < 0) { h += y0; y0 = 0; }
+  if (w > PATCH_MAX) w = PATCH_MAX;
+  if (h > PATCH_MAX) h = PATCH_MAX;
+  if (x0 + w > W) w = W - x0;
+  if (y0 + h > H) h = H - y0;
+  if (w <= 0 || h <= 0) { s_patchRect[s_back] = {0, 0, 0, 0}; return; }
+  s_patchRect[s_back] = {(int16_t)x0, (int16_t)y0, (int16_t)w, (int16_t)h};
+}
 uint32_t refreshCount() { return s_refresh; }
 
 float refreshPeriod() {
@@ -226,6 +254,12 @@ bool begin(uint8_t backlightPercent) {
     }
     if (!s_quad[i]) return false;
     memset(s_quad[i], 0, qbytes);
+  }
+
+  // Overlay patches (only read for a small part of each frame, so PSRAM is fine)
+  for (int i = 0; i < 2; i++) {
+    s_patch[i] = (uint16_t*)heap_caps_aligned_alloc(32, PATCH_MAX * PATCH_MAX * sizeof(uint16_t), MALLOC_CAP_SPIRAM);
+    if (!s_patch[i]) Serial.println("[board] no PSRAM for overlay patch (stretch disabled)");
   }
 
   Serial.println("[board] buffers ok");

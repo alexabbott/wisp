@@ -25,6 +25,17 @@ bool begin(uint8_t backlightPercent = 100);
 // Upper-left of the quadrant is the screen centre; +x goes right, +y goes down.
 uint16_t* backBuffer();
 
+// Optional patch drawn on top of the mirrored quadrant at its real screen
+// position (not mirrored), for effects that only happen in one place. Belongs
+// to the back buffer: fill it, call setBackPatch(), then present(). Stride is
+// PATCH_MAX pixels. Call setBackPatch(0, 0, 0, 0) for frames without a patch.
+static constexpr int PATCH_MAX = 256;
+uint16_t* backPatch();
+// Per patch row, the part of the row that is shown: spans[2*row] .. spans[2*row+1]
+// (patch x, end exclusive). Fill alongside the patch rows.
+int16_t* backPatchSpans();
+void setBackPatch(int x0, int y0, int w, int h);
+
 // Hands the back buffer to the display. It's shown from the next refresh, then
 // this function returns once the previous front buffer is free to draw into again.
 // Blocks for at most one refresh period.

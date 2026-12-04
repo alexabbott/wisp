@@ -16,15 +16,20 @@
 #include "../kaleido.cpp"
 #include "../stir.h"
 #include "../spin.h"
+#include "../stretch.h"
+#include "../stretch.cpp"
 #include <math.h>
 
 static kaleido::Renderer R;
 static kaleido::Stir     S;
 static kaleido::Spin     W;
+static kaleido::Stretch  T;
+static kaleido::StretchWarp X;
 
 // Scripted finger: idle 0-3 s, rub back and forth 3-8 s, rest still 10-12 s,
 // quick taps at 14, 14.6, 15.2 s, fast swipes 17-20 s, drag around the rim
-// 21-25 s (slow, then faster the other way), a flick along the rim at 26.5 s.
+// 21-25 s (slow, then faster the other way), a flick along the rim at 26.5 s,
+// stretch drags from 28 s: a slow drag, a hold (no stretch), a fast swipe, circles.
 static bool fakeFinger(double t, float& x, float& y) {
   if (t >= 3 && t < 8) {             // rubbing: ~3 strokes/s across the screen
     double a = sin((t - 3) * 2 * M_PI * 1.5);
@@ -41,6 +46,22 @@ static bool fakeFinger(double t, float& x, float& y) {
   if (t >= 21 && t < 25) {           // drag around the rim
     double a = t < 23 ? -0.6 + (t - 21) * 1.4 : -0.6 + 2.8 - (t - 23) * 2.6;
     x = 240 + 205 * cos(a); y = 240 + 205 * sin(a);
+    return true;
+  }
+  if (t >= 28 && t < 30) {           // slow drag up-right from near the centre, then hold still
+    double k = t < 29 ? (t - 28) : 1.0;
+    k = k * k * (3 - 2 * k);
+    x = 250 + 110 * k; y = 260 - 90 * k;
+    return true;
+  }
+  if (t >= 31 && t < 31.35) {        // quick swipe right to left
+    double k = (t - 31) / 0.35;
+    x = 330 - 200 * k; y = 300 - 20 * k;
+    return true;
+  }
+  if (t >= 32.5 && t < 35.5) {       // slow circles
+    double a = (t - 32.5) * 3.0;
+    x = 240 + 70 * cos(a); y = 240 + 70 * sin(a);
     return true;
   }
   if (t >= 26.5 && t < 26.8) {       // flick along the rim, then let go
@@ -60,6 +81,8 @@ int main(int argc, char** argv) {
 
   std::vector<uint16_t> quad(240 * 240, 0);
   std::vector<uint8_t> frame(480 * 480 * 3);
+  std::vector<uint16_t> patch(kaleido::StretchWarp::PATCH * kaleido::StretchWarp::PATCH, 0);
+  std::vector<int16_t> spans(kaleido::StretchWarp::PATCH * 2, 0);
   int n = (int)(seconds * fps);
   double renderMs = 0;
   for (int f = 0; f < n; f++) {
@@ -73,16 +96,26 @@ int main(int argc, char** argv) {
         double tt = t0 + (f + (k + 1.0) / sub) / fps;
         down = fakeFinger(tt, fx, fy);
         W.touch((float)(1.0 / fps / sub), down, fx, fy);
+        T.touch((float)(1.0 / fps / sub), down, fx, fy);
         S.touch((float)(1.0 / fps / sub), down, fx, fy, W.grabbing());
       }
       S.advance(1.0 / fps);
       W.advance((float)(1.0 / fps));
       R.setRotation(W.inner(), W.outer());
+      T.advance((float)(1.0 / fps));
       R.prepareFrame(S.shapeTime(), S.paletteTime());
     } else {
       R.prepareFrame(t0 + f / fps);
     }
     for (int y = 0; y < 240; y++) R.renderRow(quad.data(), y);
+    bool stretching = false;
+    if (touch) {
+      float px, py;
+      T.pull(px, py);
+      stretching = X.prepare(T.centreX(), T.centreY(), px, py, T.radiusFor(px, py));
+      if (stretching)
+        for (int y = 0; y < X.height(); y++) X.renderRow(quad.data(), patch.data(), spans.data() + 2 * y, y);
+    }
     auto b = std::chrono::high_resolution_clock::now();
     renderMs += std::chrono::duration<double, std::milli>(b - a).count();
 
@@ -91,6 +124,9 @@ int main(int argc, char** argv) {
       for (int x = 0; x < 480; x++) {
         int qx = x < 240 ? 239 - x : x - 240;
         uint16_t c = quad[qy * 240 + qx];
+        if (stretching && y >= X.y0() && y < X.y0() + X.height() &&
+            x - X.x0() >= spans[2 * (y - X.y0())] && x - X.x0() < spans[2 * (y - X.y0()) + 1])
+          c = patch[(y - X.y0()) * kaleido::StretchWarp::PATCH + (x - X.x0())];  // unmirrored patch
         uint8_t* p = &frame[(y * 480 + x) * 3];
         p[0] = ((c >> 11) & 31) * 255 / 31;
         p[1] = ((c >> 5) & 63) * 255 / 63;

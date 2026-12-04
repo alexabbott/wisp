@@ -22,7 +22,7 @@ class Spin {
  public:
   // ---- tuning ----
   float centerX = 240.f, centerY = 240.f;  // screen centre (touch coordinates)
-  float rimRadius      = 130.f;  // touches farther out than this grab the rim (screen radius 240)
+  float rimRadius      = 130.f;  // touches starting farther out than this grab the rim (screen radius 240)
   float followSeconds  = 0.035f; // smoothing of the rim following the finger
   float coastSeconds   = 1.6f;   // how long a flick keeps spinning after release
   float maxCoastSpeed  = 14.f;   // rad/s cap for flicks
@@ -33,7 +33,10 @@ class Spin {
   void touch(float dt, bool pressed, float x, float y) {
     if (dt <= 0.f) return;
     const float dx = x - centerX, dy = y - centerY;
-    const bool onRim = pressed && (dx * dx + dy * dy > rimRadius * rimRadius);
+    const bool farOut = dx * dx + dy * dy > rimRadius * rimRadius;
+    if (pressed && !wasPressed_) startedOnRim_ = farOut;  // touches starting inside stretch instead (stretch.h)
+    wasPressed_ = pressed;
+    const bool onRim = pressed && startedOnRim_ && farOut;
     if (onRim) {
       const float a = atan2f(dy, dx);
       if (grabbing_) {
@@ -84,6 +87,7 @@ class Spin {
   volatile bool  grabbing_ = false;
   volatile float grabTotal_ = 0.f, velocity_ = 0.f;
   float lastAngle_ = 0.f;
+  bool  wasPressed_ = false, startedOnRim_ = false;
   // written by advance()
   bool  wasGrabbing_ = false;
   float coast_ = 0.f, coastSpeed_ = 0.f, outer_ = 0.f, inner_ = 0.f;
