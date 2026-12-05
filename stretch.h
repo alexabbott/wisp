@@ -20,6 +20,7 @@
 #pragma once
 #include <math.h>
 #include <stdint.h>
+#include <limits.h>
 
 // On the ESP32 the warp loop lives in IRAM (like the renderer's), so it never
 // waits on flash while the patch is streamed out to PSRAM.
@@ -37,11 +38,16 @@ class Stretch {
   // ---- tuning ----
   float centerX = 240.f, centerY = 240.f;  // screen centre (touch coordinates)
   float rimRadius      = 130.f;  // touches starting farther out than this turn the rim instead
-  float radius         = 60.f;   // px: largest stretched area around the finger (radius)
-  float minRadius      = 36.f;   // px: smallest stretched area (slow drags)
-  float radiusPerPull  = 2.0f;   // stretched area grows with the stretch (keep >= 1.7, or it folds)
-  float maxPull        = 32.f;   // px: longest stretch (keep below ~0.6 * radius)
-  float trailSeconds   = 0.30f;  // how long the stretch trails the finger (longer = longer streaks)
+  // The stretched area is an ellipse around the finger, long along the drag
+  // and narrower across it (cheaper to draw, and the stretch only needs room
+  // along the drag). It grows with the stretch.
+  float length         = 92.f;   // px: largest half-length of the area (along the drag)
+  float widthRatio     = 0.45f;  // half-width = this * half-length ...
+  float minWidth       = 34.f;   // ... but at least this (px)
+  float minLength      = 40.f;   // px: smallest half-length (slow drags)
+  float lengthPerPull  = 1.75f;  // half-length grows with the stretch (keep >= 1.65, or it folds)
+  float maxPull        = 54.f;   // px: longest stretch (keep below ~0.6 * length)
+  float trailSeconds   = 0.35f;  // how long the stretch trails the finger (longer = longer streaks)
   float releaseSeconds = 0.10f;  // how quickly it relaxes after the finger lifts
 
   // Feed a touch sample. dt = seconds since the previous sample.
@@ -86,10 +92,14 @@ class Stretch {
     x = px_ * s; y = py_ * s;
   }
   // Size of the stretched area for a given pull: small, quick-to-draw areas
-  // for gentle drags, up to `radius` for fast ones.
-  float radiusFor(float x, float y) const {
-    float r = radiusPerPull * sqrtf(x * x + y * y);
-    return r < minRadius ? minRadius : (r > radius ? radius : r);
+  // for gentle drags, up to `length` for fast ones.
+  void areaFor(float x, float y, float& along, float& across) const {
+    float a = lengthPerPull * sqrtf(x * x + y * y);
+    a = a < minLength ? minLength : (a > length ? length : a);
+    float c = widthRatio * a;
+    if (c < minWidth) c = minWidth;
+    if (c > a) c = a;
+    along = a; across = c;
   }
   float centreX() const { return cx_; }   // where the finger is (or last was)
   float centreY() const { return cy_; }
@@ -105,23 +115,32 @@ class Stretch {
 };
 
 // Resamples the stretched patch out of the rendered (mirrored) quadrant.
-// Screen point p shows the image at p - pull * k(|p - centre|), with
-// k = (1 - d^2/radius^2)^2: the content around the finger is pulled along
-// with it, stretched out behind and squeezed ahead. The displacement is
-// evaluated on a coarse grid and interpolated per pixel; pixels are
-// bilinearly filtered so stretched shapes stay smooth.
+// Screen point p shows the image at p - pull * k(p), with k = (1 - e)^2 and
+// e = a^2/along^2 + c^2/across^2 (a, c: offset from the finger along and
+// across the pull): the content around the finger is pulled along with it,
+// stretched out behind and squeezed ahead. The displacement is evaluated on
+// a coarse grid and interpolated per pixel; stretched pixels are bilinearly
+// filtered so they stay smooth.
 class StretchWarp {
  public:
   static constexpr int PATCH = 256;  // max patch width/height (patch buffer stride)
   static constexpr int QW = 240, SCREEN = 480;
 
   // Sets up a frame. Returns false if there's nothing to stretch.
-  bool prepare(float cx, float cy, float pullX, float pullY, float radius) {
+  bool prepare(float cx, float cy, float pullX, float pullY, float along, float across) {
     on_ = false;
-    if (pullX * pullX + pullY * pullY < 0.04f) return false;
-    if (radius > PATCH / 2 - 2) radius = PATCH / 2 - 2;
-    int x0 = (int)floorf(cx - radius), y0 = (int)floorf(cy - radius);
-    int x1 = (int)ceilf(cx + radius) + 1, y1 = (int)ceilf(cy + radius) + 1;
+    const float pl = sqrtf(pullX * pullX + pullY * pullY);
+    if (pl < 0.5f) return false;  // moves nothing by half a pixel
+    const float lim = PATCH / 2 - 2;
+    if (along > lim) along = lim;
+    if (across > along) across = along;
+    const float ux = pullX / pl, uy = pullY / pl;
+    const float iA = 1.f / (along * along), iC = 1.f / (across * across);
+    // bounding box of the ellipse
+    const float hx = sqrtf(along * along * ux * ux + across * across * uy * uy);
+    const float hy = sqrtf(along * along * uy * uy + across * across * ux * ux);
+    int x0 = (int)floorf(cx - hx), y0 = (int)floorf(cy - hy);
+    int x1 = (int)ceilf(cx + hx) + 1, y1 = (int)ceilf(cy + hy) + 1;
     if (x0 < 0) x0 = 0;
     if (y0 < 0) y0 = 0;
     if (x1 > SCREEN) x1 = SCREEN;
@@ -129,24 +148,35 @@ class StretchWarp {
     if (x1 - x0 < 2 || y1 - y0 < 2) return false;
     x0_ = x0; y0_ = y0; w_ = x1 - x0; h_ = y1 - y0;
     cx_ = cx; cy_ = cy;
-    // Only redraw where the content moves by at least half a pixel: the
-    // displacement |pull| * (1 - d^2/R^2)^2 is smaller than that near the edge.
-    const float pl = sqrtf(pullX * pullX + pullY * pullY);
-    const float edge = pl > 0.5f ? 1.f - sqrtf(0.5f / pl) : 0.f;
-    r2_ = radius * radius * edge;
-    const float inv2 = 1.f / (radius * radius);
+    // e = ka*dx^2 + kb*dx*dy + kc*dy^2
+    const float ka = ux * ux * iA + uy * uy * iC;
+    const float kb = 2.f * ux * uy * (iA - iC);
+    const float kc = uy * uy * iA + ux * ux * iC;
+    ka_ = ka; kb_ = kb; kc_ = kc;
+    // Only redraw where the content moves by at least half a pixel:
+    // pull * (1 - e)^2 >= 0.5  <=>  e <= 1 - sqrt(0.5 / pull).
+    edge_ = 1.f - sqrtf(0.5f / pl);
     gw_ = (w_ + G - 1) / G + 1;
     gh_ = (h_ + G - 1) / G + 1;
+    int32_t lo = INT32_MAX, hi = INT32_MIN;
     for (int m = 0; m < gh_; m++) {
       for (int k = 0; k < gw_; k++) {
         const float X = (float)(x0 + k * G), Y = (float)(y0 + m * G);
         const float dx = X - cx, dy = Y - cy;
-        float q = 1.f - (dx * dx + dy * dy) * inv2;
+        float q = 1.f - (ka * dx * dx + kb * dx * dy + kc * dy * dy);
         q = q > 0.f ? q * q : 0.f;
-        node_[m][k][0] = (int32_t)((X - pullX * q) * 256.f + 0.5f);
-        node_[m][k][1] = (int32_t)((Y - pullY * q) * 256.f + 0.5f);
+        const int32_t sx = (int32_t)((X - pullX * q) * 256.f + 0.5f);
+        const int32_t sy = (int32_t)((Y - pullY * q) * 256.f + 0.5f);
+        node_[m][k][0] = sx;
+        node_[m][k][1] = sy;
+        if (sx < lo) lo = sx;
+        if (sy < lo) lo = sy;
+        if (sx > hi) hi = sx;
+        if (sy > hi) hi = sy;
       }
     }
+    // every sample well inside the screen: the per-pixel edge clamps can go
+    inside_ = lo >= 2 * 256 && hi <= (SCREEN - 3) * 256;
     on_ = true;
     return true;
   }
@@ -158,7 +188,7 @@ class StretchWarp {
   int  height() const { return h_; }
 
   // Fills patch row `row` (0..height()-1, stride PATCH) from the quadrant.
-  // Only the disc around the finger is displaced, so only that part of the
+  // Only the ellipse around the finger is displaced, so only that part of the
   // row is written: span[0]..span[1] (patch x, end exclusive; equal = empty).
   // The display shows the mirrored quadrant everywhere else. (stretch.cpp)
   STRETCH_HOT void renderRow(const uint16_t* quad, uint16_t* patch, int16_t* span, int row) const;
@@ -171,7 +201,9 @@ class StretchWarp {
 
   bool    on_ = false;
   int     x0_ = 0, y0_ = 0, w_ = 0, h_ = 0, gw_ = 0, gh_ = 0;
-  float   cx_ = 0.f, cy_ = 0.f, r2_ = 1.f;
+  float   cx_ = 0.f, cy_ = 0.f, ka_ = 0.f, kb_ = 0.f, kc_ = 0.f, edge_ = 0.f;
+  bool    inside_ = false;
+  template <bool CLAMP> inline __attribute__((always_inline)) void warpSpan(const uint16_t* quad, uint16_t* out, int row, int a, int b) const;
   int32_t node_[GN][GN][2];
 };
 

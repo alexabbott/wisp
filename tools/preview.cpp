@@ -112,7 +112,9 @@ int main(int argc, char** argv) {
     if (touch) {
       float px, py;
       T.pull(px, py);
-      stretching = X.prepare(T.centreX(), T.centreY(), px, py, T.radiusFor(px, py));
+      float along, across;
+      T.areaFor(px, py, along, across);
+      stretching = X.prepare(T.centreX(), T.centreY(), px, py, along, across);
       if (stretching)
         for (int y = 0; y < X.height(); y++) X.renderRow(quad.data(), patch.data(), spans.data() + 2 * y, y);
     }

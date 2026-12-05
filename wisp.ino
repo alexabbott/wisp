@@ -93,7 +93,9 @@ static void renderTask(void*) {
     T.advance((float)dt);
     float px, py;
     T.pull(px, py);
-    const bool stretching = board::backPatch() && X.prepare(T.centreX(), T.centreY(), px, py, T.radiusFor(px, py));
+    float along, across;
+    T.areaFor(px, py, along, across);
+    const bool stretching = board::backPatch() && X.prepare(T.centreX(), T.centreY(), px, py, along, across);
     lastTarget = target;
     s_paletteT = S.paletteTime();
     xTaskNotify(s_workerTask, JOB_PALETTE, eSetValueWithOverwrite);

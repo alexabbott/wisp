@@ -14,7 +14,7 @@ When you let go it eases back over about a second. Finger speed drives an "energ
 
 Only one quadrant is rendered and mirrored by the display. Because of that, the rotation is mirrored too: the X and Y axes act as kaleidoscope mirrors. The direction follows the quadrant your finger is in, so the pattern under your finger always moves with it.
 
-**Drag to stretch.** Drag a finger across the screen, starting anywhere inside the rim zone, and the pattern under it is pulled along behind the finger. The shapes there stretch out into teardrops and streaks. Nothing happens to a finger that is resting still: the stretch exists only while the finger moves and relaxes when it stops or lifts. Unlike everything else, the stretch is not mirrored. Only the area under the finger changes. A touch that starts near the rim turns the pattern instead. The stretched area grows with drag speed (radius 36–60 px) so the frame rate stays at 58.5 fps. Tuning values are at the top of `stretch.h`.
+**Drag to stretch.** Drag a finger across the screen, starting anywhere inside the rim zone, and the pattern under it is pulled along behind the finger. The shapes there stretch out into teardrops and streaks. Nothing happens to a finger that is resting still: the stretch exists only while the finger moves and relaxes when it stops or lifts. Unlike everything else, the stretch is not mirrored. Only the area under the finger changes. A touch that starts near the rim turns the pattern instead. The stretched area is an ellipse that is long along the drag and narrower across it. It grows with drag speed, up to 92 px half-length with stretches of up to 54 px, and the frame rate stays at 58.5 fps. Tuning values are at the top of `stretch.h`.
 
 ## Files
 | File | Purpose |
@@ -31,7 +31,7 @@ Only one quadrant is rendered and mirrored by the display. Because of that, the 
 ## How it works
 - **Quadrant mirroring:** every fold count is even, so the image is mirror-symmetric about both axes. Only one 240×240 quadrant (115 KB) is rendered per frame.
 - **Scan-out:** the RGB panel runs without a framebuffer. The bounce-buffer ISR builds each 480-px line by mirroring the quadrant, reading from internal SRAM, so no PSRAM bandwidth is used.
-- **Stretch overlay:** while you stretch, both cores resample a small disc around the finger out of the finished quadrant. They use a coarse displacement grid with bilinear filtering where the content is stretched and nearest-pixel elsewhere. The result goes into a PSRAM patch (`board::backPatch()`, plus per-row spans), and the ISR copies the patch over the mirrored lines at its real, unmirrored position. The patch is double-buffered with the quadrant.
+- **Stretch overlay:** while you stretch, both cores resample an ellipse around the finger out of the finished quadrant. They use a coarse displacement grid with bilinear filtering where the content is stretched and nearest-pixel elsewhere. The result goes into a PSRAM patch (`board::backPatch()`, plus per-row spans), and the ISR copies the patch over the mirrored lines at its real, unmirrored position. The patch is double-buffered with the quadrant.
 - **Tear-free:** the quadrant is double-buffered and swapped at vsync.
 - **Dual core:** both cores render rows in parallel.
 - **Vsync-locked time:** animation time comes from the refresh counter, so motion stays smooth.

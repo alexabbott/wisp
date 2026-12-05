@@ -8,22 +8,9 @@
 
 namespace kaleido {
 
-STRETCH_HOT void StretchWarp::renderRow(const uint16_t* quad, uint16_t* patch, int16_t* span, int row) const {
-  uint16_t* out = patch + row * PATCH;
-  const int Y = y0_ + row;
-  span[0] = span[1] = 0;
-  const float dy = (float)Y - cy_;
-  const float rem = r2_ - dy * dy;
-  if (rem <= 0.f) return;
-  const float half = sqrtf(rem);
-  int a = (int)floorf(cx_ - half) - x0_;
-  int b = (int)ceilf(cx_ + half) + 1 - x0_;
-  if (a < 0) a = 0;
-  if (b > w_) b = w_;
-  if (a >= b) return;
-  span[0] = (int16_t)a;
-  span[1] = (int16_t)b;
-
+// (inlined into renderRow, so it lives in IRAM too)
+template <bool CLAMP>
+inline void StretchWarp::warpSpan(const uint16_t* quad, uint16_t* out, int row, int a, int b) const {
   const int m  = row / G;
   const int fy = row - m * G;
   const int32_t* n0 = &node_[m][0][0];
@@ -50,8 +37,10 @@ STRETCH_HOT void StretchWarp::renderRow(const uint16_t* quad, uint16_t* patch, i
         u = (u < 0 ? -u : u);  // nearest quadrant pixel = (|u| - 128 + 128) >> 8
         v = (v < 0 ? -v : v);
         int ix = u >> 8, iy = v >> 8;
-        if (ix > QW - 1) ix = QW - 1;
-        if (iy > QW - 1) iy = QW - 1;
+        if (CLAMP) {
+          if (ix > QW - 1) ix = QW - 1;
+          if (iy > QW - 1) iy = QW - 1;
+        }
         out[i] = quad[iy * QW + ix];
       }
       continue;
@@ -65,8 +54,10 @@ STRETCH_HOT void StretchWarp::renderRow(const uint16_t* quad, uint16_t* patch, i
       if (v < 0) v = 0;
       int ix = u >> 8, iy = v >> 8;
       uint32_t wx = (u >> 3) & 31, wy = (v >> 3) & 31;
-      if (ix > QW - 2) { ix = QW - 2; wx = 31; }
-      if (iy > QW - 2) { iy = QW - 2; wy = 31; }
+      if (CLAMP) {
+        if (ix > QW - 2) { ix = QW - 2; wx = 31; }
+        if (iy > QW - 2) { iy = QW - 2; wy = 31; }
+      }
       const uint16_t* p = quad + iy * QW + ix;
       const uint32_t c00 = spread(p[0]), c01 = spread(p[1]);
       const uint32_t c10 = spread(p[QW]), c11 = spread(p[QW + 1]);
@@ -76,6 +67,27 @@ STRETCH_HOT void StretchWarp::renderRow(const uint16_t* quad, uint16_t* patch, i
       out[i] = (uint16_t)(c | (c >> 16));
     }
   }
+}
+
+STRETCH_HOT void StretchWarp::renderRow(const uint16_t* quad, uint16_t* patch, int16_t* span, int row) const {
+  span[0] = span[1] = 0;
+  // the row's part of the ellipse: ka*dx^2 + kb*dy*dx + kc*dy^2 <= edge
+  const float dy = (float)(y0_ + row) - cy_;
+  const float b = kb_ * dy, c = kc_ * dy * dy - edge_;
+  const float disc = b * b - 4.f * ka_ * c;
+  if (disc <= 0.f) return;
+  const float r = sqrtf(disc), inv = 0.5f / ka_;
+  const float xl = cx_ + (-b - r) * inv, xr = cx_ + (-b + r) * inv;
+  int a = (int)xl - x0_;  // xl >= x0_ - 1, so truncation is fine
+  int e = (int)xr + 2 - x0_;
+  if (a < 0) a = 0;
+  if (e > w_) e = w_;
+  if (a >= e) return;
+  span[0] = (int16_t)a;
+  span[1] = (int16_t)e;
+  uint16_t* out = patch + row * PATCH;
+  if (inside_) warpSpan<false>(quad, out, row, a, e);
+  else         warpSpan<true>(quad, out, row, a, e);
 }
 
 }  // namespace kaleido
