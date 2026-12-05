@@ -6,7 +6,8 @@
 //
 // Build:  clang++ -O2 -std=c++17 -I.. preview.cpp -o preview
 // Usage:  ./preview <seconds> <fps> [start_time] [touch] [theme] > frames.rgb
-//         theme = 0 classic (default), 1 night (black, rainbow, glitter)
+//         theme = 0 classic (default), 1 night (black, rainbow, glitter),
+//                 2 bubblegum (pink/purple/pastel, heart-shaped pattern, glitter)
 //         touch = 1 simulates a finger rubbing / tapping (see fakeFinger) and
 //         draws a translucent dot where it is.
 #include <stdio.h>
@@ -78,7 +79,7 @@ int main(int argc, char** argv) {
   float fps     = argc > 2 ? atof(argv[2]) : 30.f;
   float t0      = argc > 3 ? atof(argv[3]) : 0.f;
   bool  touch   = argc > 4 && atoi(argv[4]) != 0;
-  int   theme   = argc > 5 ? atoi(argv[5]) : 0;  // 0 classic, 1 night
+  int   theme   = argc > 5 ? atoi(argv[5]) : 0;  // 0 classic, 1 night, 2 bubblegum
   if (!R.begin(malloc)) return 1;
 
   std::vector<uint16_t> quad(240 * 240, 0);

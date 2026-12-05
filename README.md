@@ -4,11 +4,12 @@ Draws full-resolution (480×480) animations on the round ST7701 panel.
 The frame rate is locked to the panel refresh, about 58 fps.
 
 ## Themes
-**Tap the centre** of the screen to switch between two colour themes of the same kaleidoscope. A tap is a short, still touch (under 0.3 s, moving less than 18 px) that starts within 72 px of the centre. The new theme grows out from the centre over the old one in a 0.6 s ring wipe. Tuning values are at the top of `tap.h`.
+**Tap the centre** of the screen to cycle through three colour themes of the same kaleidoscope. A tap is a short, still touch (under 0.3 s, moving less than 18 px) that starts within 72 px of the centre. The new theme grows out from the centre over the old one in a 0.6 s ring wipe. Tuning values are at the top of `tap.h`.
 1. **Classic**: the original colour palettes on a light background.
 2. **Night**: the same shapes on a black background, with saturated rainbow bands whose hues slowly slide through the pattern, plus twinkling four-pointed star glitter.
+3. **Bubblegum**: blush-pink background with fills that breathe between hot pink and lavender, pastel accents (mint, sky, peach) and a pearly sheen sliding through the bands, plus twinkling pastel glitter like the night theme. The kaleidoscope's shapes are hearts (one per fold, tips pointing at the centre, the same size as the other themes' shapes) that wobble with the pattern and slowly flow outward, turning into a star in the middle.
 
-All the touch interactions below work the same way in both themes.
+All the touch interactions below work the same way in every theme.
 
 ## Touch
 On its own the kaleidoscope drifts calmly. Touching the screen whips it up:
@@ -28,7 +29,7 @@ Only one quadrant is rendered and mirrored by the display. Because of that, the 
 |---|---|
 | `wisp.ino` | Setup and the dual-core render loop. Prints fps and render time to Serial every 2 s |
 | `kaleido.h` | Portable renderer (fixed-point, table driven). Renders one 240×240 quadrant |
-| `kaleido.cpp` | The per-pixel inner loop and the night theme's glitter pass, kept in IRAM on the ESP32 |
+| `kaleido.cpp` | The per-pixel inner loop, the glitter pass (night and bubblegum) and the bubblegum heart lattice, kept in IRAM on the ESP32 |
 | `tap.h` | Touch interaction: tapping the centre switches themes (portable) |
 | `stir.h` | Touch interaction: rubbing/swiping speeds up the animation (portable) |
 | `spin.h` | Touch interaction: dragging around the rim turns and twists the pattern (portable) |
@@ -40,7 +41,7 @@ Only one quadrant is rendered and mirrored by the display. Because of that, the 
 - **Quadrant mirroring:** every fold count is even, so the image is mirror-symmetric about both axes. Only one 240×240 quadrant (115 KB) is rendered per frame.
 - **Scan-out:** the RGB panel runs without a framebuffer. The bounce-buffer ISR builds each 480-px line by mirroring the quadrant, reading from internal SRAM, so no PSRAM bandwidth is used.
 - **Stretch overlay:** while you stretch, both cores resample an ellipse around the finger out of the finished quadrant. They use a coarse displacement grid with bilinear filtering where the content is stretched and nearest-pixel elsewhere. The result goes into a PSRAM patch (`board::backPatch()`, plus per-row spans), and the ISR copies the patch over the mirrored lines at its real, unmirrored position. The patch is double-buffered with the quadrant.
-- **Themes:** a theme only swaps the colour LUT the pixel loop reads, so the classic theme costs nothing extra. The night theme then runs a glitter pass over each row: one hash per 8×8 cell decides whether that cell holds a star, plus its twinkle phase, speed and rainbow tint. Only lit stars touch pixels, and they only brighten them (per-channel max). Night renders in about 14.0 ms per frame, compared with 13.1 ms for classic. Both run at 58.5 fps.
+- **Themes:** a theme only swaps the colour LUT the pixel loop reads, so the classic theme costs nothing extra. The night theme then runs a glitter pass over each row: one hash per 8×8 cell decides whether that cell holds a star, plus its twinkle phase, speed and rainbow tint. Only lit stars touch pixels, and they only brighten them (per-channel max). Night renders in about 14.0 ms per frame, compared with 13.1 ms for classic. Bubblegum bends the pattern with a heart lattice in log-polar coordinates (one heart per fold in square cells, so they keep their shape and grow towards the rim). An 8 KB table in internal SRAM holds the distance to the nearest heart. Each frame, every ring's table row and blend weight are worked out once (that is how the hearts flow outward), so the pixel loop only reads two neighbouring table rows and blends them. The result is added to the pattern value, which runs at quarter strength without its finest layer, and turns the colour bands into heart outlines. Then the same glitter pass as night runs with pastel tints. Bubblegum renders in about 14.1 ms. All three run at 58.5 fps.
 - **Tear-free:** the quadrant is double-buffered and swapped at vsync.
 - **Dual core:** both cores render rows in parallel.
 - **Vsync-locked time:** animation time comes from the refresh counter, so motion stays smooth.
@@ -74,6 +75,16 @@ arduino-cli upload  --fqbn esp32:esp32:esp32s3:PSRAM=opi,FlashSize=16M,CDCOnBoot
 - `sparkleOn`: share of each twinkle cycle a star is lit (out of 4096)
 - slot colours and glitter tints: `buildNight()`
 
+## Tweaking the bubblegum theme (`kaleido.h`)
+- `bubbleMixSeconds`: pink to lavender breathing period
+- `pearlSeconds`: time for the pearly sheen to sweep through the bands
+- `heartFlow`: how fast the heart rings flow outward (rings per second)
+- `heartSize`: heart size within its lattice cell (set before `begin()`)
+- `heartWeight`: heart contour strength; higher gives more nested outlines (set before `begin()`)
+- `heartCore`: radius in px inside which the hearts stop shrinking and become a star (set before `begin()`)
+- glitter: shares `sparkleSeconds`, `sparkleDensity` and `sparkleOn` with the night theme
+- colours and glitter tints: `buildBubble()`
+
 ## Host preview
 Requires Python with `opencv-python-headless` and `numpy`.
 ```sh
@@ -81,5 +92,5 @@ cd tools
 clang++ -O2 -std=c++17 preview.cpp -o /tmp/kpreview
 /tmp/kpreview 40 30 | python3 make_preview.py out/preview 30       # 40 s at 30 fps
 /tmp/kpreview 36 30 0 1 | python3 make_preview.py out/touch 30     # scripted finger (rub, taps, swipes, rim turn 21-25 s, flick 26.5 s, stretch 28-35.5 s)
-/tmp/kpreview 36 30 0 1 1 | python3 make_preview.py out/night 30   # 5th argument: theme (0 classic, 1 night)
+/tmp/kpreview 36 30 0 1 1 | python3 make_preview.py out/night 30   # 5th argument: theme (0 classic, 1 night, 2 bubblegum)
 ```

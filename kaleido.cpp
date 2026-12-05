@@ -8,11 +8,15 @@
 
 namespace kaleido {
 
-// The shared per-pixel loop; the theme only changes which colour LUT it reads.
+// The shared per-pixel loop; the theme changes which colour LUT it reads, and
+// HEART (bubblegum) bends the pattern into nested hearts.
+template <bool HEART>
 inline __attribute__((always_inline)) void Renderer::spanBody(const uint16_t* L, const uint32_t* g, uint16_t* out,
                                                               int x0, int x1, uint32_t fold) const {
   const int16_t*  S   = sinT_;
-  const int32_t w1 = w1_, w2 = w2_, w3 = w3_, dens = density_, off = lutOffset_;
+  const int32_t w1 = w1_, w2 = w2_, w3 = w3_, dens = density_;
+  // bubblegum: the heart table's +128 bias, taken out exactly (128 << 8 = 8 << 12)
+  const int32_t off = HEART ? lutOffset_ - 8 * density_ : lutOffset_;
 
   for (int x = x0; x < x1; x++) {
     const uint32_t e  = g[x];
@@ -31,15 +35,26 @@ inline __attribute__((always_inline)) void Renderer::spanBody(const uint16_t* L,
     const int32_t s1 = KS(re[1] + ((u[1] * E) >> 11) + ((s0 * w1) >> 12));
     const int32_t a2 = KS(2 * u[2] + ((s0 * w2) >> 12));
     const int32_t s2 = (KS(re[2] + ((s1 * w2) >> 12)) * (4096 + (((a2 - 4096) * E) >> 12))) >> 12;
-    const int32_t s3 = KS(re[3] + ((u[3] * E) >> 11) + (((s1 + s2) * w3) >> 12));
+    int32_t f = s0 + s1 + s2;
+    if (!HEART) f += KS(re[3] + ((u[3] * E) >> 11) + (((s1 + s2) * w3) >> 12)) >> 1;  // about +-14k
 #undef KS
-    const int32_t f = s0 + s1 + s2 + (s3 >> 1);  // about +-14k
+    if (HEART) {
+      // re[6] = this ring's row of the heart table, whose columns span the
+      // half-wedge between two mirror lines (j = 0..511), so the hearts are as
+      // big as the kaleidoscope's own shapes. The distance to the nearest heart
+      // makes heart-shaped bands; the usual pattern (at quarter strength,
+      // without its finest layer) keeps them wobbling and alive. re[7] blends
+      // towards the next row, so the outlines stay smooth.
+      const uint8_t* h = HT_ + re[6] + (j >> 2);
+      const int32_t  a = h[0];
+      f = (f >> 2) + (a << 8) + (h[HTX] - a) * (int32_t)re[7];
+    }
     out[x] = L[(((f * dens) >> 12) + off) & (LUTN - 1)];
   }
 }
 
 KALEIDO_HOT void Renderer::renderSpan(const uint32_t* g, uint16_t* out, int x0, int x1, uint32_t fold) const {
-  spanBody(lut_[0], g, out, x0, x1, fold);
+  spanBody<false>(lut_[0], g, out, x0, x1, fold);
 }
 
 // brighten only (per-channel max), so glitter never darkens the colours
@@ -50,12 +65,11 @@ static inline uint16_t maxRGB(uint32_t c, uint32_t s) {
   return (uint16_t)(r | g | b);
 }
 
-// Night theme: the same loop, then a glitter pass over the row. Each 8x8 cell gets
-// one hash; a few twinkle, each with its own phase, speed and rainbow tint, drawn
-// as a four-pointed star. Only lit stars touch pixels, so it costs almost nothing.
-KALEIDO_HOT void Renderer::renderSpanSparkle(const uint32_t* g, uint16_t* out, int x0, int x1, uint32_t fold,
-                                             int qy) const {
-  spanBody(lut_[1], g, out, x0, x1, fold);
+// Glitter pass over a finished row (night and bubblegum). Each 8x8 cell gets one
+// hash; a few twinkle, each with its own phase, speed and tint, drawn as a
+// four-pointed star. Only lit stars touch pixels, so it costs almost nothing.
+inline __attribute__((always_inline)) void Renderer::glitter(uint16_t* out, int x0, int x1, int qy,
+                                                             const uint16_t (*spkT)[8]) const {
 
   const uint32_t rowKey = (uint32_t)(qy >> 3) * 0x85EBCA77u;
   const int      ly = qy & 7;
@@ -75,7 +89,7 @@ KALEIDO_HOT void Renderer::renderSpanSparkle(const uint32_t* g, uint16_t* out, i
     if (v >= sOn) continue;
     const uint32_t tri  = v < (sOn >> 1) ? v : sOn - v;  // fade in, fade out
     const int      peak = (int)((tri * 20) / sOn);
-    const uint16_t* spk = spk_[(hs >> 12) & 7];
+    const uint16_t* spk = spkT[(hs >> 12) & 7];
     const int base = cx << 3;
     for (int ax = 0; ax <= reach; ax++) {
       const int fall = (ay == 0 || ax == 0) ? ax + ay : 2;  // ax==ay==1 is the core's corner
@@ -88,6 +102,21 @@ KALEIDO_HOT void Renderer::renderSpanSparkle(const uint32_t* g, uint16_t* out, i
       if (xr >= x0 && xr < x1) out[xr] = maxRGB(out[xr], s);
     }
   }
+}
+
+
+// Night theme: rainbow fills on black, then glitter.
+KALEIDO_HOT void Renderer::renderSpanSparkle(const uint32_t* g, uint16_t* out, int x0, int x1, uint32_t fold,
+                                             int qy) const {
+  spanBody<false>(lut_[1], g, out, x0, x1, fold);
+  glitter(out, x0, x1, qy, spk_[0]);
+}
+
+// Bubblegum theme: the heart-shaped pattern in pinks and pastels, then glitter.
+KALEIDO_HOT void Renderer::renderSpanBubble(const uint32_t* g, uint16_t* out, int x0, int x1, uint32_t fold,
+                                            int qy) const {
+  spanBody<true>(lut_[2], g, out, x0, x1, fold);
+  glitter(out, x0, x1, qy, spk_[1]);
 }
 
 }  // namespace kaleido

@@ -99,6 +99,13 @@ class Renderer {
   float sparkleSeconds = 4.0f;   // slowest glitter twinkle period (others are 2x-4x faster)
   uint32_t sparkleDensity = 90;  // of 256: share of 8x8 cells that twinkle
   uint32_t sparkleOn      = 520; // of 4096: share of its cycle a cell is lit
+  // bubblegum theme
+  float bubbleMixSeconds = 9.0f;   // pink <-> purple breathing period
+  float pearlSeconds     = 6.0f;   // time for the pearly sheen to sweep through the bands
+  float heartFlow        = 0.15f;  // heart rings flowing outward, rings per second
+  float heartSize        = 0.85f;  // heart size within its lattice cell (set before begin())
+  float heartWeight      = 0.5f;   // heart outline density (higher = more nested outlines; set before begin())
+  float heartCore        = 90.f;   // px: inside this the hearts stop shrinking and turn into a star (set before begin())
 
   // Allocates and fills the per-pixel polar coordinate table.
   // `alloc` lets the caller choose the memory (internal SRAM vs PSRAM).
@@ -107,9 +114,9 @@ class Renderer {
       sinT_[i] = (int16_t)lrintf(4096.f * sinf(kTwoPi * i / SINN));
 
     // radial curves, only read by prepareShape() (sequentially), so any memory will do
-    float* pt = (float*)alloc(4 * NR * sizeof(float));
+    float* pt = (float*)alloc(5 * NR * sizeof(float));
     if (!pt) return false;
-    P05_ = pt; P08_ = pt + NR; P11_ = pt + 2 * NR; RW_ = pt + 3 * NR;
+    P05_ = pt; P08_ = pt + NR; P11_ = pt + 2 * NR; RW_ = pt + 3 * NR; LNR_ = pt + 4 * NR;
 
     int total = 0;
     for (int y = 0; y < QW; y++) {
@@ -135,7 +142,14 @@ class Renderer {
       // rotation weight: centre follows rotInner_, outer rings follow rotOuter_
       RW_[i] = smooth01((rn - 0.12f) / 0.78f);
       RE_[i][5] = 0;
+      // bubblegum heart lattice: rings are spaced by log radius, so the hearts
+      // keep their shape and grow outward (frozen inside heartCore: a star)
+      const float rpx = (float)i / RSUB;
+      LNR_[i] = logf(rpx > heartCore ? rpx : heartCore) * (HPW / kTwoPi);  // rings, before x fold
+      RE_[i][6] = RE_[i][7] = 0;
     }
+
+    buildHeartTable();
 
     geo_ = (uint32_t*)alloc(total * sizeof(uint32_t));
     if (!geo_) return false;
@@ -174,11 +188,15 @@ class Renderer {
     preparePalette(tPalette);
   }
   // theme 0 = classic (light background), 1 = night (black background,
-  // rainbow colours and twinkling glitter). Each theme has its own LUT, so both
-  // can be prepared for the same frame (used while wiping between themes).
+  // rainbow colours and twinkling glitter), 2 = bubblegum (pink, purple and
+  // pastels with a pearly sheen, heart-shaped pattern and pastel glitter). Each
+  // theme has its own LUT, so two can be prepared for the same frame (used while
+  // wiping between themes).
+  static constexpr int NTHEMES = 3;
   void preparePalette(double tSeconds, int theme = 0) {
-    if (theme == 1) buildNight(tSeconds * speed);
-    else            buildPalette(tSeconds * speed);
+    if (theme == 1)      buildNight(tSeconds * speed);
+    else if (theme == 2) buildBubble(tSeconds * speed);
+    else                 buildPalette(tSeconds * speed);
   }
 
   void prepareShape(double tSeconds) {
@@ -219,7 +237,14 @@ class Renderer {
     const double turn = 65536.0 / (double)kTwoPi;
     const uint32_t rotIn = (uint32_t)(int64_t)llround(fmod((double)rotInner_ * turn, 65536.0) + 65536.0);
     const float    rotD  = (float)((double)(rotOuter_ - rotInner_) * turn);
+    // bubblegum: this frame's heart-table row for each ring (rings inside the
+    // wipe radius use the new fold count, the rest the old one)
+    const uint32_t hflow = (uint32_t)(int64_t)(fmod(t * heartFlow, 1.0) * 65536.0);
+    const float    hqNew = 65536.f * foldNew_, hqOld = 65536.f * foldOld_;
     for (int i = 0; i < NR; i++) {
+      const uint32_t rq = (uint32_t)(int32_t)(LNR_[i] * (i < wipeRi_ ? hqNew : hqOld)) - hflow;
+      RE_[i][6] = (uint16_t)(((rq >> 10) & (HTY - 1)) * HTX);
+      RE_[i][7] = (uint16_t)((rq >> 2) & 255);  // blend towards the next row
       RE_[i][5] = (uint16_t)(rotIn + (uint32_t)(int32_t)lrintf(rotD * RW_[i]));
       const float p0 = P05_[i], p1 = P08_[i], p2 = P11_[i];
       const float rr = p1 + gs * 0.5f * (p2 - p0) + gs * gs * 0.5f * (p2 - 2.f * p1 + p0);
@@ -294,11 +319,15 @@ class Renderer {
   // Hot pixel loops; defined in kaleido.cpp (so they can be placed in IRAM on the ESP32).
   void renderSpan(const uint32_t* g, uint16_t* out, int x0, int x1, uint32_t fold) const;
   void renderSpanSparkle(const uint32_t* g, uint16_t* out, int x0, int x1, uint32_t fold, int qy) const;
+  void renderSpanBubble(const uint32_t* g, uint16_t* out, int x0, int x1, uint32_t fold, int qy) const;
+  void glitter(uint16_t* out, int x0, int x1, int qy, const uint16_t (*spkT)[8]) const;
+  template <bool HEART>
   void spanBody(const uint16_t* L, const uint32_t* g, uint16_t* out, int x0, int x1, uint32_t fold) const;
   inline void span(const uint32_t* g, uint16_t* out, int x0, int x1, uint32_t fold, int theme, int qy) const {
     if (x0 >= x1) return;
-    if (theme == 1) renderSpanSparkle(g, out, x0, x1, fold, qy);
-    else            renderSpan(g, out, x0, x1, fold);
+    if (theme == 1)      renderSpanSparkle(g, out, x0, x1, fold, qy);
+    else if (theme == 2) renderSpanBubble(g, out, x0, x1, fold, qy);
+    else                 renderSpan(g, out, x0, x1, fold);
   }
 
   // cos(2*pi*x) via the integer sine table (x in cycles)
@@ -424,8 +453,133 @@ class Renderer {
         float c[3];
         const float v = (l + 1) / 8.f;
         hsv(k / 8.f + hueT, 0.55f * (1.f - v * v), v, c);
-        spk_[k][l] = rgb565(c[0], c[1], c[2]);
+        spk_[0][k][l] = rgb565(c[0], c[1], c[2]);
       }
+  }
+
+  // Bubblegum theme: blush-pink background, white rims, rose outlines, fills that
+  // breathe between hot pink and lavender, pastel accents and a pearly sheen
+  // sliding through the bands. The hot loop bends the pattern into hearts and
+  // adds pastel glitter.
+  void buildBubble(double t) {
+    const float mixT  = (float)fmod(t / bubbleMixSeconds, 1.0);
+    const float pearl = (float)fmod(t / pearlSeconds, 1.0);
+    // same glitter clock as the night theme
+    sparkT_ = (uint32_t)(int64_t)(fmod(t / sparkleSeconds, 1.0) * 4294967296.0);
+
+    static const float BG[3] = {255, 206, 230}, RIM[3] = {255, 250, 255}, INK[3] = {205, 60, 150};
+    static const float PINK[3] = {255, 70, 165}, PURPLE[3] = {160, 100, 250};
+    inkColor_[2] = rgb565(INK[0], INK[1], INK[2]);
+
+    struct Stop { float h; int slot; };  // slot: 0 bg 1 rim 2 ink 3 fill 4 accent
+    static const Stop stops[] = {
+      {0.00f, 0}, {0.36f, 1}, {0.43f, 2}, {0.52f, 3}, {0.72f, 2}, {0.80f, 4}, {0.92f, 2},
+    };
+    static const int NS = sizeof(stops) / sizeof(stops[0]);
+    const float aa = 0.03f;  // softer band edges than the other themes
+    for (int i = 0; i < LUTN; i++) {
+      const float x = (float)i / LUTN;
+      const float h = x < 0.5f ? x * 2.f : (1.f - x) * 2.f;
+      auto slot = [&](int sl, float* c) {
+        const float* src = sl == 0 ? BG : sl == 1 ? RIM : INK;
+        if (sl == 4) {  // accent: pastels (mint, sky, peach, lilac) drifting through the bands
+          hsv(x * 3.f + mixT, 0.30f, 1.f, c);
+          return;
+        }
+        if (sl == 3) {  // fill: pink <-> purple, varying across the bands and in time
+          const float m = 0.5f + 0.5f * fastCos(x * 3.f + mixT - 0.25f);  // sin, via the table
+          float u = (h - 0.52f) / 0.20f;  // 0..1 across the band
+          u = u < 0.f ? 0.f : u > 1.f ? 1.f : u;
+          const float lift = 0.22f * fastCos(0.5f * u - 0.25f);  // soft highlight, sin(pi u)
+          for (int k = 0; k < 3; k++) {
+            const float v = PINK[k] + (PURPLE[k] - PINK[k]) * m;
+            c[k] = v + (255.f - v) * lift;
+          }
+          return;
+        }
+        for (int k = 0; k < 3; k++) c[k] = src[k];
+      };
+      int b = 0;
+      while (b + 1 < NS && h >= stops[b + 1].h) b++;
+      float c[3];
+      slot(stops[b].slot, c);
+      if (b > 0) {
+        float d = (h - stops[b].h) / aa;
+        if (d < 1.f) {
+          float w = 0.5f + 0.5f * d, p[3];
+          slot(stops[b - 1].slot, p);
+          for (int k = 0; k < 3; k++) c[k] = p[k] + (c[k] - p[k]) * w;
+        }
+      }
+      if (b + 1 < NS) {
+        float d = (stops[b + 1].h - h) / aa;
+        if (d < 1.f) {
+          float w = 0.5f + 0.5f * d, q[3];
+          slot(stops[b + 1].slot, q);
+          for (int k = 0; k < 3; k++) c[k] = q[k] + (c[k] - q[k]) * w;
+        }
+      }
+      // pearly sheen: a soft iridescent highlight sliding through the bands (not on ink)
+      if (stops[b].slot != 2) {
+        float d = x - pearl;
+        d -= floorf(d + 0.5f);
+        const float sh = (d < 0.12f && d > -0.12f) ? 0.55f * expf(-(d * d) * (1.f / (0.035f * 0.035f))) : 0.f;
+        if (sh > 0.004f) {
+          float ir[3];
+          hsv(0.75f + 0.25f * (d / 0.07f), 0.18f, 1.f, ir);  // lilac -> pink -> peach
+          for (int k = 0; k < 3; k++) c[k] += (ir[k] - c[k]) * sh;
+        }
+      }
+      lut_[2][i] = rgb565(c[0], c[1], c[2]);
+    }
+    // glitter colours: 8 pastel tints (pink, lilac, sky, mint, peach...) x 8
+    // brightness levels, rising to white at the peak. On the light background
+    // they only show where they are brighter than the colours below them.
+    static const float TINT[8][3] = {
+      {255, 150, 210}, {205, 160, 255}, {160, 205, 255}, {170, 245, 220},
+      {255, 200, 160}, {255, 170, 240}, {180, 180, 255}, {255, 235, 170},
+    };
+    for (int k = 0; k < 8; k++)
+      for (int l = 0; l < 8; l++) {
+        const float v = (l + 1) / 8.f, w = v * v;
+        float c[3];
+        for (int q = 0; q < 3; q++) c[q] = (TINT[k][q] + (255.f - TINT[k][q]) * w) * (0.55f + 0.45f * v);
+        spk_[1][k][l] = rgb565(c[0], c[1], c[2]);
+      }
+  }
+
+  // Heart lattice for the bubblegum theme, in log-polar cell units: x across
+  // one fold period of angle (0..1), y = rings outward (one ring = 1, so the
+  // cells are square, and there is one heart per fold, as big as the
+  // kaleidoscope's own shapes). Each heart sits on a mirror line (x = 0 and 1,
+  // y = 0.5) and is symmetric, so it survives the folding intact. Tips point
+  // at the centre, lobes outward. The pixel loop only sees the folded angle, so
+  // the table holds x in [0, 0.5): HT_[row * HTX + col] = distance to the
+  // nearest heart (inside negative), scaled and offset by 128.
+  void buildHeartTable() {
+    auto dot2 = [](float x, float y) { return x * x + y * y; };
+    auto sdHeart = [&](float x, float y) {  // tip at the origin, lobes up (Inigo Quilez)
+      x = fabsf(x);
+      if (y + x > 1.f) return sqrtf(dot2(x - 0.25f, y - 0.75f)) - 0.35355339f;
+      const float m = 0.5f * fmaxf(x + y, 0.f);
+      const float d = sqrtf(fminf(dot2(x, y - 1.f), dot2(x - m, y - m)));
+      return x > y ? d : -d;
+    };
+    const float s = heartSize, k = 312.f * heartWeight;
+    for (int yi = 0; yi < HTY; yi++)
+      for (int xi = 0; xi < HTX; xi++) {
+        const float x = (xi + 0.5f) / (2 * HTX), y = (yi + 0.5f) / HTY;
+        float d = 1e9f;
+        for (int cy = -1; cy <= 2; cy++)
+          for (int cx = -1; cx <= 1; cx++) {
+            // one heart per cell, at (cx, cy + 0.5)
+            float a = sdHeart((x - cx) / s, (y - cy - 0.5f) / s + 0.55f) * s;
+            d = fminf(d, a);
+          }
+        const int v = 128 + (int)lrintf(d * k);
+        HT_[yi * HTX + xi] = (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v);
+      }
+    memcpy(HT_ + HTY * HTX, HT_, HTX);
   }
 
   // hue in cycles (wraps), s and v 0..1, output 0..255
@@ -449,15 +603,21 @@ class Renderer {
 
   int16_t   sinT_[SINN];
   // Interleaved so each pixel touches one radial and one angular record:
-  //   RE_[ri] = {radial phase of layers 0..3, angular envelope (Q12), ring rotation, pad x2}
+  //   RE_[ri] = {radial phase of layers 0..3, angular envelope (Q12), ring rotation,
+  //              heart-table row offset (bubblegum), pad}
   //   UT_[j]  = {angular phase of layers 0..3}
   uint16_t  RE_[NR][8];
   int16_t   UT_[NU][NLAYER];
-  float     *P05_ = nullptr, *P08_ = nullptr, *P11_ = nullptr, *RW_ = nullptr;
+  float     *P05_ = nullptr, *P08_ = nullptr, *P11_ = nullptr, *RW_ = nullptr, *LNR_ = nullptr;
   float     rotInner_ = 0.f, rotOuter_ = 0.f;
-  uint16_t  lut_[2][LUTN];   // per theme
-  uint16_t  spk_[8][8];      // glitter colours (night theme)
+  uint16_t  lut_[NTHEMES][LUTN];  // per theme
+  uint16_t  spk_[2][8][8];   // glitter colours (night, bubblegum)
   uint32_t  sparkT_ = 0;
+  static constexpr int HTX = 128, HTY = 64;  // heart lattice table (bubblegum)
+  static constexpr float HPW = 1.f;          // heart rings per fold period of angle (square cells)
+  // 8 KB, internal RAM: in PSRAM its reads cost ~4 ms a frame, and much more
+  // static data pushes a quadrant buffer out to PSRAM
+  uint8_t   HT_[(HTY + 1) * HTX];  // last row repeats row 0
   uint32_t* geo_ = nullptr;
   size_t    geoBytes_ = 0;
   int       rowOff_[QW];
@@ -465,7 +625,7 @@ class Renderer {
   int32_t   w1_ = 0, w2_ = 0, w3_ = 0, density_ = 0, lutOffset_ = 0;
   int       wipeRi_ = 0, wipeBand_ = 0;
   uint32_t  foldNew_ = 8, foldOld_ = 8;
-  uint16_t  inkColor_[2] = {0, 0};
+  uint16_t  inkColor_[NTHEMES] = {0, 0, 0};
 };
 
 }  // namespace kaleido

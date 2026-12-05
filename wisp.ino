@@ -8,7 +8,7 @@
 //   USB CDC On Boot:  Disabled  (Serial log goes via the CH343 USB-UART port)
 //
 // Files:
-//   kaleido.h   the renderer, with two colour themes (portable; also used by tools/preview.cpp)
+//   kaleido.h   the renderer, with three colour themes (portable; also used by tools/preview.cpp)
 //   tap.h       touch: tap the centre to switch themes
 //   stir.h      touch: rub / swipe to speed the animation up
 //   spin.h      touch: drag around the rim to turn (and twist) the pattern
@@ -49,11 +49,12 @@ static int16_t* volatile s_patchSpans = nullptr;
 enum : uint32_t { JOB_PALETTE = 1, JOB_RENDER = 2, JOB_STRETCH = 3 };
 static std::atomic<int>  s_nextRow{0};
 
-// Colour themes (0 classic, 1 night). A centre tap switches to the next one with
+// Colour themes (0 classic, 1 night, 2 bubblegum). A centre tap switches to the next one with
 // a ring wipe: the new theme grows out from the centre over the old one.
-static constexpr int   kModes       = 2;
+static constexpr int   kModes       = kaleido::Renderer::NTHEMES;
 static constexpr float kWipeSeconds = 0.6f;
 static volatile int    s_mode = 0, s_prevMode = 0;
+static const char* const kThemeNames[] = {"classic", "night", "bubblegum"};
 static volatile int    s_wipeRi = -1;  // wipe radius (1/RSUB px), -1 = no wipe
 
 // stats (written by render task, read by loop)
@@ -240,7 +241,7 @@ void loop() {
   if (df) {
     Serial.printf("fps: %.1f  render: %.2f ms/frame (prepare %.2f)  theme: %s  folds: %d\n",
                   df * 1000.0f / (now - lastMs), (us - lastUs) / 1000.0f / df,
-                  (pu - lastPrep) / 1000.0f / df, s_mode == 1 ? "night" : "classic", R.foldCount());
+                  (pu - lastPrep) / 1000.0f / df, kThemeNames[s_mode], R.foldCount());
     Serial.printf("  touch energy: %.2f  rim: %.2f rad (twist %.2f)%s%s\n", S.energy(), W.outer(),
                   W.outer() - W.inner(), W.grabbing() ? "  [turning]" : "", T.dragging() ? "  [stretching]" : "");
   } else {
