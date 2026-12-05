@@ -1,4 +1,4 @@
-// wisp - animated kaleidoscope for the Waveshare ESP32-S3-Touch-LCD-2.1
+// wisp - animated kaleidoscope / neon tunnel for the Waveshare ESP32-S3-Touch-LCD-2.1
 //
 // Arduino IDE settings (Tools menu):
 //   Board:            ESP32S3 Dev Module
@@ -8,7 +8,9 @@
 //   USB CDC On Boot:  Disabled  (Serial log goes via the CH343 USB-UART port)
 //
 // Files:
-//   kaleido.h   the renderer (portable; also used by tools/preview.cpp)
+//   kaleido.h   mode 1: the kaleidoscope renderer (portable; also used by tools/preview.cpp)
+//   tunnel.h    mode 2: the neon hex tunnel renderer (portable, shares kaleido's geometry)
+//   tap.h       touch: tap the centre to switch modes
 //   stir.h      touch: rub / swipe to speed the animation up
 //   spin.h      touch: drag around the rim to turn (and twist) the pattern
 //   stretch.h   touch: drag inside the screen to stretch the pattern under the finger
@@ -29,8 +31,12 @@
 #include "stir.h"
 #include "spin.h"
 #include "stretch.h"
+#include "tunnel.h"
+#include "tap.h"
 
-static kaleido::Renderer R;
+static kaleido::Renderer R;     // mode 0: kaleidoscope
+static kaleido::Tunnel   U;     // mode 1: neon tunnel
+static kaleido::Tap      P;     // touch interaction (tap the centre to switch modes)
 static kaleido::Stir     S;     // touch interaction (rub / swipe to whip it up)
 static kaleido::Spin     W;     // touch interaction (drag around the rim to turn it)
 static kaleido::Stretch  T;     // touch interaction (drag inside to stretch it)
@@ -46,14 +52,53 @@ static int16_t* volatile s_patchSpans = nullptr;
 enum : uint32_t { JOB_PALETTE = 1, JOB_RENDER = 2, JOB_STRETCH = 3 };
 static std::atomic<int>  s_nextRow{0};
 
+// Animation modes. A centre tap switches to the next one with a ring wipe:
+// the new mode grows out from the centre over the old one.
+static constexpr int   kModes       = 2;
+static constexpr float kWipeSeconds = 0.6f;
+static volatile int    s_mode = 0, s_prevMode = 0;
+static volatile int    s_wipeRi = -1;  // wipe radius (1/RSUB px), -1 = no wipe
+
 // stats (written by render task, read by loop)
 static volatile uint32_t s_frames = 0;
 static volatile uint32_t s_renderUsAccum = 0;
 static volatile uint32_t s_prepUsAccum = 0;
 
+static inline void renderRange(int mode, uint16_t* buf, int y, int xa, int xb) {
+  if (xa >= xb) return;
+  if (mode == 1) U.renderRowRange(buf, y, xa, xb);
+  else           R.renderRowRange(buf, y, xa, xb);
+}
+
 static void renderRows(uint16_t* buf) {
+  const int mode = s_mode, prev = s_prevMode, wipe = s_wipeRi;
   int y;
-  while ((y = s_nextRow.fetch_add(1, std::memory_order_relaxed)) < kaleido::QW) R.renderRow(buf, y);
+  while ((y = s_nextRow.fetch_add(1, std::memory_order_relaxed)) < kaleido::QW) {
+    const int n = R.rowLength(y);
+    if (wipe < 0) { renderRange(mode, buf, y, 0, n); continue; }
+    // [new mode | dark ring | old mode]; radius increases along the row
+    const uint32_t* g = R.geometry() + R.rowOffset(y);
+    const int band = 3 * kaleido::RSUB;
+    const int x1 = kaleido::Renderer::firstAtLeast(g, n, wipe - band + 1);
+    const int x2 = kaleido::Renderer::firstAtLeast(g, n, wipe + band);
+    renderRange(mode, buf, y, 0, x1);
+    for (int x = x1; x < x2; x++) buf[y * kaleido::QW + x] = 0;
+    renderRange(prev, buf, y, x2, n);
+  }
+}
+
+static void preparePalettes(double t) {
+  const int mode = s_mode, prev = s_prevMode;
+  const bool both = s_wipeRi >= 0 && prev != mode;
+  if (mode == 1 || (both && prev == 1)) U.preparePalette(t);
+  if (mode == 0 || (both && prev == 0)) R.preparePalette(t);
+}
+
+static void prepareShapes(double t) {
+  const int mode = s_mode, prev = s_prevMode;
+  const bool both = s_wipeRi >= 0 && prev != mode;
+  if (mode == 1 || (both && prev == 1)) U.prepareShape(t);
+  if (mode == 0 || (both && prev == 0)) R.prepareShape(t);
 }
 
 static void stretchRows() {
@@ -70,7 +115,7 @@ static void workerTask(void*) {
   for (;;) {
     uint32_t job = 0;
     xTaskNotifyWait(0, 0xFFFFFFFF, &job, portMAX_DELAY);
-    if (job == JOB_PALETTE) R.preparePalette(s_paletteT);
+    if (job == JOB_PALETTE) preparePalettes(s_paletteT);
     else if (job == JOB_STRETCH) stretchRows();
     else                    renderRows(s_target);
     xSemaphoreGive(s_workerDone);
@@ -81,6 +126,7 @@ static void workerTask(void*) {
 static void renderTask(void*) {
   const double period = board::refreshPeriod();
   uint32_t lastTarget = board::refreshCount();
+  float wipeT = 0.f;
   for (;;) {
     uint32_t t0 = micros();
     // Advance the animation clocks to the refresh this frame will appear on, so
@@ -90,7 +136,19 @@ static void renderTask(void*) {
     S.advance(dt);
     W.advance((float)dt);
     R.setRotation(W.inner(), W.outer());
+    U.setRotation(W.inner(), W.outer());
     T.advance((float)dt);
+    // centre tap: start a wipe to the next mode (ignored while one is running)
+    if (P.take() && s_wipeRi < 0) {
+      s_prevMode = s_mode;
+      s_mode = (s_mode + 1) % kModes;
+      wipeT = 0.f;
+      s_wipeRi = 0;
+    } else if (s_wipeRi >= 0) {
+      wipeT += (float)dt;
+      const float wp = kaleido::smooth01(wipeT / kWipeSeconds);
+      s_wipeRi = wp >= 1.f ? -1 : (int)(wp * (kaleido::NR + 16 * kaleido::RSUB));
+    }
     float px, py;
     T.pull(px, py);
     float along, across;
@@ -99,7 +157,7 @@ static void renderTask(void*) {
     lastTarget = target;
     s_paletteT = S.paletteTime();
     xTaskNotify(s_workerTask, JOB_PALETTE, eSetValueWithOverwrite);
-    R.prepareShape(S.shapeTime());
+    prepareShapes(S.shapeTime());
     xSemaphoreTake(s_workerDone, portMAX_DELAY);
     s_prepUsAccum = s_prepUsAccum + (micros() - t0);
 
@@ -141,6 +199,7 @@ static void touchTask(void*) {
     W.touch(dt, down, (float)x, (float)y);
     T.touch(dt, down, (float)x, (float)y);
     S.touch(dt, down, (float)x, (float)y, W.grabbing());
+    P.touch(dt, down, (float)x, (float)y);
     prevUs = now;
   }
 }
@@ -154,17 +213,22 @@ static void* geometryAlloc(size_t bytes) {
   return heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM);
 }
 
+static void* fastAlloc(size_t bytes) {
+  void* p = heap_caps_malloc(bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  return p ? p : heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM);
+}
+
 void setup() {
   Serial.begin(115200);
   for (uint32_t t0 = millis(); !Serial && millis() - t0 < 3000;) delay(10);
   delay(1500);  // give the host time to (re)open the port
-  Serial.println("\nwisp: kaleidoscope starting");
+  Serial.println("\nwisp: starting (tap the centre to switch modes)");
 
   if (!board::begin(100)) {
     Serial.println("Display init failed");
     for (;;) delay(1000);
   }
-  if (!R.begin(geometryAlloc)) {
+  if (!R.begin(geometryAlloc) || !U.begin(R, fastAlloc)) {
     Serial.println("Out of memory for geometry table");
     for (;;) delay(1000);
   }
@@ -181,6 +245,7 @@ void setup() {
   xTaskCreatePinnedToCore(workerTask, "kworker", 4096, nullptr, 10, &s_workerTask, 0);
   xTaskCreatePinnedToCore(renderTask, "krender", 6144, nullptr, 10, nullptr, 1);
   if (s_touchOk) xTaskCreatePinnedToCore(touchTask, "ktouch", 4096, nullptr, 5, nullptr, 0);
+  Serial.printf("running; free internal: %u\n", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
 }
 
 void loop() {
@@ -190,9 +255,9 @@ void loop() {
   uint32_t f = s_frames, us = s_renderUsAccum, pu = s_prepUsAccum;
   uint32_t df = f - lastFrames;
   if (df) {
-    Serial.printf("fps: %.1f  render: %.2f ms/frame (prepare %.2f)  folds: %d\n",
+    Serial.printf("fps: %.1f  render: %.2f ms/frame (prepare %.2f)  mode: %s\n",
                   df * 1000.0f / (now - lastMs), (us - lastUs) / 1000.0f / df,
-                  (pu - lastPrep) / 1000.0f / df, R.foldCount());
+                  (pu - lastPrep) / 1000.0f / df, s_mode == 1 ? "tunnel" : "kaleidoscope");
     Serial.printf("  touch energy: %.2f  rim: %.2f rad (twist %.2f)%s%s\n", S.energy(), W.outer(),
                   W.outer() - W.inner(), W.grabbing() ? "  [turning]" : "", T.dragging() ? "  [stretching]" : "");
   } else {

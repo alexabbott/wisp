@@ -101,6 +101,11 @@ class Renderer {
     for (int i = 0; i < SINN; i++)
       sinT_[i] = (int16_t)lrintf(4096.f * sinf(kTwoPi * i / SINN));
 
+    // radial curves, only read by prepareShape() (sequentially), so any memory will do
+    float* pt = (float*)alloc(4 * NR * sizeof(float));
+    if (!pt) return false;
+    P05_ = pt; P08_ = pt + NR; P11_ = pt + 2 * NR; RW_ = pt + 3 * NR;
+
     int total = 0;
     for (int y = 0; y < QW; y++) {
       float dy = y + 0.5f;
@@ -236,23 +241,31 @@ class Renderer {
 
   // Renders one quadrant row qy (0..239) into quad[qy*240 .. +239].
   // Thread-safe across rows: call from multiple cores with different rows.
-  inline void renderRow(uint16_t* quad, int qy) const {
+  inline void renderRow(uint16_t* quad, int qy) const { renderRowRange(quad, qy, 0, rowLen_[qy]); }
+
+  // Renders only pixels [xa, xb) of quadrant row qy (used for mode transitions).
+  inline void renderRowRange(uint16_t* quad, int qy, int xa, int xb) const {
     const uint32_t* g   = geo_ + rowOff_[qy];
     uint16_t*       out = quad + qy * QW;
-    const int       n   = rowLen_[qy];
-    if (wipeBand_ == 0) { renderSpan(g, out, 0, n, foldNew_); return; }
+    if (wipeBand_ == 0) { renderSpan(g, out, xa, xb, foldNew_); return; }
     // Symmetry transition: radius increases along the row, so the row splits into
     // [new fold | dark ring | old fold] spans.
-    const int x1 = firstAtLeast(g, n, wipeRi_ - wipeBand_ + 1);
-    const int x2 = firstAtLeast(g, n, wipeRi_ + wipeBand_);
-    renderSpan(g, out, 0, x1, foldNew_);
+    const int n  = rowLen_[qy];
+    const int x1 = clampTo(firstAtLeast(g, n, wipeRi_ - wipeBand_ + 1), xa, xb);
+    const int x2 = clampTo(firstAtLeast(g, n, wipeRi_ + wipeBand_), xa, xb);
+    renderSpan(g, out, xa, x1, foldNew_);
     for (int x = x1; x < x2; x++) out[x] = inkColor_;
-    renderSpan(g, out, x2, n, foldOld_);
+    renderSpan(g, out, x2, xb, foldOld_);
   }
 
   int foldCount() const { return foldNew_; }
 
- private:
+  // Per-pixel polar table, shared with other renderers (tunnel.h):
+  // entry = radius index (1/RSUB px, low 16 bits) | angle (65536 = full turn, high 16 bits).
+  const uint32_t* geometry() const { return geo_; }
+  int rowOffset(int qy) const { return rowOff_[qy]; }
+  int rowLength(int qy) const { return rowLen_[qy]; }
+
   // first x in [0,n) whose radius index >= r (n if none); radius is monotonic in x
   static int firstAtLeast(const uint32_t* g, int n, int r) {
     int lo = 0, hi = n;
@@ -262,6 +275,9 @@ class Renderer {
     }
     return lo;
   }
+
+ private:
+  static int clampTo(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
 
   // Hot pixel loop; defined in kaleido.cpp (so it can be placed in IRAM on the ESP32).
   void renderSpan(const uint32_t* g, uint16_t* out, int x0, int x1, uint32_t fold) const;
@@ -334,7 +350,7 @@ class Renderer {
   //   UT_[j]  = {angular phase of layers 0..3}
   uint16_t  RE_[NR][8];
   int16_t   UT_[NU][NLAYER];
-  float     P05_[NR], P08_[NR], P11_[NR], RW_[NR];
+  float     *P05_ = nullptr, *P08_ = nullptr, *P11_ = nullptr, *RW_ = nullptr;
   float     rotInner_ = 0.f, rotOuter_ = 0.f;
   uint16_t  lut_[LUTN];
   uint32_t* geo_ = nullptr;
