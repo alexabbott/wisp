@@ -3,12 +3,12 @@
 Draws full-resolution (480×480) animations on the round ST7701 panel.
 The frame rate is locked to the panel refresh, about 58 fps.
 
-## Modes
-**Tap the centre** of the screen to switch modes. A tap is a short, still touch (under 0.3 s, moving less than 18 px) that starts within 72 px of the centre. The new mode grows out from the centre over the old one in a 0.6 s ring wipe. Tuning values are at the top of `tap.h`.
-1. **Kaleidoscope**: a morphing mandala (`kaleido.h`).
-2. **Neon tunnel**: a flight down a hexagonal tunnel lined with glowing neon panels (`tunnel.h`). Each panel is outlined by nested neon tubes with white-hot cores. The rings of panels stream out of a glowing vanishing point, and the colour scheme cross-fades every 6 s.
+## Themes
+**Tap the centre** of the screen to switch between two colour themes of the same kaleidoscope. A tap is a short, still touch (under 0.3 s, moving less than 18 px) that starts within 72 px of the centre. The new theme grows out from the centre over the old one in a 0.6 s ring wipe. Tuning values are at the top of `tap.h`.
+1. **Classic**: the original colour palettes on a light background.
+2. **Night**: the same shapes on a black background, with saturated rainbow bands whose hues slowly slide through the pattern, plus twinkling four-pointed star glitter.
 
-All the touch interactions below work the same way in both modes.
+All the touch interactions below work the same way in both themes.
 
 ## Touch
 On its own the kaleidoscope drifts calmly. Touching the screen whips it up:
@@ -28,9 +28,8 @@ Only one quadrant is rendered and mirrored by the display. Because of that, the 
 |---|---|
 | `wisp.ino` | Setup and the dual-core render loop. Prints fps and render time to Serial every 2 s |
 | `kaleido.h` | Portable renderer (fixed-point, table driven). Renders one 240×240 quadrant |
-| `kaleido.cpp` | The per-pixel inner loop, kept in IRAM on the ESP32 |
-| `tunnel.h`, `tunnel.cpp` | Second mode: neon hex tunnel renderer. It shares kaleido's per-pixel geometry, and its inner loop is in IRAM (portable) |
-| `tap.h` | Touch interaction: tapping the centre switches modes (portable) |
+| `kaleido.cpp` | The per-pixel inner loop and the night theme's glitter pass, kept in IRAM on the ESP32 |
+| `tap.h` | Touch interaction: tapping the centre switches themes (portable) |
 | `stir.h` | Touch interaction: rubbing/swiping speeds up the animation (portable) |
 | `spin.h` | Touch interaction: dragging around the rim turns and twists the pattern (portable) |
 | `stretch.h`, `stretch.cpp` | Touch interaction: dragging stretches the pattern under the finger. The resampling loop is in IRAM (portable) |
@@ -41,7 +40,7 @@ Only one quadrant is rendered and mirrored by the display. Because of that, the 
 - **Quadrant mirroring:** every fold count is even, so the image is mirror-symmetric about both axes. Only one 240×240 quadrant (115 KB) is rendered per frame.
 - **Scan-out:** the RGB panel runs without a framebuffer. The bounce-buffer ISR builds each 480-px line by mirroring the quadrant, reading from internal SRAM, so no PSRAM bandwidth is used.
 - **Stretch overlay:** while you stretch, both cores resample an ellipse around the finger out of the finished quadrant. They use a coarse displacement grid with bilinear filtering where the content is stretched and nearest-pixel elsewhere. The result goes into a PSRAM patch (`board::backPatch()`, plus per-row spans), and the ISR copies the patch over the mirrored lines at its real, unmirrored position. The patch is double-buffered with the quadrant.
-- **Tunnel:** the angle is folded into half a hexagon side and the radius is converted to a "hexagon radius". The tunnel depth (`depthScale / h + scroll`) comes from a per-frame table, and the colour comes from a small LUT indexed by haze level, colour pair and distance to the panel edge. It costs about 9.4 ms per frame, compared with 13.2 ms for the kaleidoscope.
+- **Themes:** a theme only swaps the colour LUT the pixel loop reads, so the classic theme costs nothing extra. The night theme then runs a glitter pass over each row: one hash per 8×8 cell decides whether that cell holds a star, plus its twinkle phase, speed and rainbow tint. Only lit stars touch pixels, and they only brighten them (per-channel max). Night renders in about 14.0 ms per frame, compared with 13.1 ms for classic. Both run at 58.5 fps.
 - **Tear-free:** the quadrant is double-buffered and swapped at vsync.
 - **Dual core:** both cores render rows in parallel.
 - **Vsync-locked time:** animation time comes from the refresh counter, so motion stays smooth.
@@ -68,13 +67,12 @@ arduino-cli upload  --fqbn esp32:esp32:esp32s3:PSRAM=opi,FlashSize=16M,CDCOnBoot
 - palette table in `buildPalette()`
 - `PCLK_HZ` in `board.h`: panel pixel clock (16 MHz gives about 58 Hz). Lower it if you see flicker or shifting.
 
-## Tweaking (`tunnel.h`)
-- `ringsPerSecond`: flight speed (rubbing speeds it up)
-- `depthScale`: tunnel perspective. Smaller values give bigger panels
-- `panelsPerSide`: wall panels per hexagon side
-- `paletteSeconds`: time between colour scheme changes
-- colour schemes: `TUNNEL_SCHEMES[]`
-- neon tube profile: `prof_` in `begin()`
+## Tweaking the night theme (`kaleido.h`)
+- `nightHueSpeed`: how fast the rainbow hues slide through the bands
+- `sparkleSeconds`: base twinkle period
+- `sparkleDensity`: share of 8×8 cells that hold a star (out of 256)
+- `sparkleOn`: share of each twinkle cycle a star is lit (out of 4096)
+- slot colours and glitter tints: `buildNight()`
 
 ## Host preview
 Requires Python with `opencv-python-headless` and `numpy`.
@@ -83,5 +81,5 @@ cd tools
 clang++ -O2 -std=c++17 preview.cpp -o /tmp/kpreview
 /tmp/kpreview 40 30 | python3 make_preview.py out/preview 30       # 40 s at 30 fps
 /tmp/kpreview 36 30 0 1 | python3 make_preview.py out/touch 30     # scripted finger (rub, taps, swipes, rim turn 21-25 s, flick 26.5 s, stretch 28-35.5 s)
-/tmp/kpreview 36 30 0 1 1 | python3 make_preview.py out/tunnel 30  # 5th argument: mode (0 kaleidoscope, 1 tunnel)
+/tmp/kpreview 36 30 0 1 1 | python3 make_preview.py out/night 30   # 5th argument: theme (0 classic, 1 night)
 ```

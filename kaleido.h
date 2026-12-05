@@ -94,6 +94,11 @@ class Renderer {
   float paletteSeconds = 5.0f;   // time between palette changes
   float fadeSeconds    = 0.9f;   // palette cross-fade / ring-wipe duration
   float speed          = 1.0f;   // global animation speed multiplier
+  // night theme
+  float nightHueSpeed  = 0.045f; // rainbow slide, hue cycles per second
+  float sparkleSeconds = 4.0f;   // slowest glitter twinkle period (others are 2x-4x faster)
+  uint32_t sparkleDensity = 90;  // of 256: share of 8x8 cells that twinkle
+  uint32_t sparkleOn      = 520; // of 4096: share of its cycle a cell is lit
 
   // Allocates and fills the per-pixel polar coordinate table.
   // `alloc` lets the caller choose the memory (internal SRAM vs PSRAM).
@@ -168,7 +173,13 @@ class Renderer {
     prepareShape(tShape);
     preparePalette(tPalette);
   }
-  void preparePalette(double tSeconds) { buildPalette(tSeconds * speed); }
+  // theme 0 = classic (light background), 1 = night (black background,
+  // rainbow colours and twinkling glitter). Each theme has its own LUT, so both
+  // can be prepared for the same frame (used while wiping between themes).
+  void preparePalette(double tSeconds, int theme = 0) {
+    if (theme == 1) buildNight(tSeconds * speed);
+    else            buildPalette(tSeconds * speed);
+  }
 
   void prepareShape(double tSeconds) {
     const double t  = tSeconds * speed;
@@ -241,26 +252,27 @@ class Renderer {
 
   // Renders one quadrant row qy (0..239) into quad[qy*240 .. +239].
   // Thread-safe across rows: call from multiple cores with different rows.
-  inline void renderRow(uint16_t* quad, int qy) const { renderRowRange(quad, qy, 0, rowLen_[qy]); }
+  inline void renderRow(uint16_t* quad, int qy, int theme = 0) const { renderRowRange(quad, qy, 0, rowLen_[qy], theme); }
 
-  // Renders only pixels [xa, xb) of quadrant row qy (used for mode transitions).
-  inline void renderRowRange(uint16_t* quad, int qy, int xa, int xb) const {
+  // Renders only pixels [xa, xb) of quadrant row qy (used for theme transitions).
+  inline void renderRowRange(uint16_t* quad, int qy, int xa, int xb, int theme = 0) const {
     const uint32_t* g   = geo_ + rowOff_[qy];
     uint16_t*       out = quad + qy * QW;
-    if (wipeBand_ == 0) { renderSpan(g, out, xa, xb, foldNew_); return; }
+    if (wipeBand_ == 0) { span(g, out, xa, xb, foldNew_, theme, qy); return; }
     // Symmetry transition: radius increases along the row, so the row splits into
     // [new fold | dark ring | old fold] spans.
     const int n  = rowLen_[qy];
     const int x1 = clampTo(firstAtLeast(g, n, wipeRi_ - wipeBand_ + 1), xa, xb);
     const int x2 = clampTo(firstAtLeast(g, n, wipeRi_ + wipeBand_), xa, xb);
-    renderSpan(g, out, xa, x1, foldNew_);
-    for (int x = x1; x < x2; x++) out[x] = inkColor_;
-    renderSpan(g, out, x2, xb, foldOld_);
+    span(g, out, xa, x1, foldNew_, theme, qy);
+    const uint16_t ink = inkColor_[theme];
+    for (int x = x1; x < x2; x++) out[x] = ink;
+    span(g, out, x2, xb, foldOld_, theme, qy);
   }
 
   int foldCount() const { return foldNew_; }
 
-  // Per-pixel polar table, shared with other renderers (tunnel.h):
+  // Per-pixel polar table:
   // entry = radius index (1/RSUB px, low 16 bits) | angle (65536 = full turn, high 16 bits).
   const uint32_t* geometry() const { return geo_; }
   int rowOffset(int qy) const { return rowOff_[qy]; }
@@ -279,8 +291,15 @@ class Renderer {
  private:
   static int clampTo(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
 
-  // Hot pixel loop; defined in kaleido.cpp (so it can be placed in IRAM on the ESP32).
+  // Hot pixel loops; defined in kaleido.cpp (so they can be placed in IRAM on the ESP32).
   void renderSpan(const uint32_t* g, uint16_t* out, int x0, int x1, uint32_t fold) const;
+  void renderSpanSparkle(const uint32_t* g, uint16_t* out, int x0, int x1, uint32_t fold, int qy) const;
+  void spanBody(const uint16_t* L, const uint32_t* g, uint16_t* out, int x0, int x1, uint32_t fold) const;
+  inline void span(const uint32_t* g, uint16_t* out, int x0, int x1, uint32_t fold, int theme, int qy) const {
+    if (x0 >= x1) return;
+    if (theme == 1) renderSpanSparkle(g, out, x0, x1, fold, qy);
+    else            renderSpan(g, out, x0, x1, fold);
+  }
 
   // cos(2*pi*x) via the integer sine table (x in cycles)
   inline float fastCos(float x) const {
@@ -313,7 +332,7 @@ class Renderer {
     };
     float cols[5][3];
     for (int s = 0; s < 5; s++) slotColor(s, cols[s]);
-    inkColor_ = rgb565(cols[2][0], cols[2][1], cols[2][2]);
+    inkColor_[0] = rgb565(cols[2][0], cols[2][1], cols[2][2]);
 
     for (int i = 0; i < LUTN; i++) {
       float x = (float)i / LUTN;
@@ -340,8 +359,92 @@ class Renderer {
           for (int k = 0; k < 3; k++) c[k] = q[k] + (c[k] - q[k]) * w;
         }
       }
-      lut_[i] = rgb565(c[0], c[1], c[2]);
+      lut_[0][i] = rgb565(c[0], c[1], c[2]);
     }
+  }
+
+  // Night theme: the same band layout as the classic palette, but on black, with
+  // rainbow fills whose hues slide continuously, glowing rims and, in the hot
+  // loop, twinkling glitter.
+  void buildNight(double t) {
+    const float hueT = (float)fmod(t * nightHueSpeed, 1.0);
+    // glitter clock: one full twinkle cycle every sparkleSeconds (wraps at 2^32)
+    sparkT_ = (uint32_t)(int64_t)(fmod(t / sparkleSeconds, 1.0) * 4294967296.0);
+    inkColor_[1] = 0;
+
+    struct Stop { float h; int slot; };  // slot: 0 bg 1 rim 2 ink 3 fill 4 accent
+    static const Stop stops[] = {
+      {0.00f, 0}, {0.36f, 1}, {0.43f, 2}, {0.52f, 3}, {0.72f, 2}, {0.80f, 4}, {0.92f, 2},
+    };
+    static const int NS = sizeof(stops) / sizeof(stops[0]);
+    const float aa = 0.012f;
+    for (int i = 0; i < LUTN; i++) {
+      const float x = (float)i / LUTN;
+      const float h = x < 0.5f ? x * 2.f : (1.f - x) * 2.f;
+      // colour of each slot at this LUT position (hue follows x, so neighbouring
+      // contour bands get neighbouring rainbow colours)
+      auto slot = [&](int sl, float* c) {
+        switch (sl) {
+          case 0: c[0] = c[1] = c[2] = 0.f; break;                                     // black
+          case 1: hsv(x * 5.f + hueT + 0.15f, 0.45f, 1.00f, c); break;                 // pale glow
+          case 2: c[0] = c[1] = c[2] = 0.f; break;                                     // black ink
+          case 3: {                                                                     // rainbow fill
+            const float u = (h - 0.52f) / 0.20f;                                       // 0..1 across the band
+            hsv(x * 5.f + 0.6f * u + hueT, 1.f, 0.55f + 0.45f * sinf(3.14159265f * (u < 0 ? 0 : u > 1 ? 1 : u)), c);
+            break;
+          }
+          default: hsv(x * 5.f + hueT + 0.45f, 0.85f, 1.f, c); break;                 // accent
+        }
+      };
+      int b = 0;
+      while (b + 1 < NS && h >= stops[b + 1].h) b++;
+      float c[3];
+      slot(stops[b].slot, c);
+      if (b > 0) {
+        float d = (h - stops[b].h) / aa;
+        if (d < 1.f) {
+          float w = 0.5f + 0.5f * d, p[3];
+          slot(stops[b - 1].slot, p);
+          for (int k = 0; k < 3; k++) c[k] = p[k] + (c[k] - p[k]) * w;
+        }
+      }
+      if (b + 1 < NS) {
+        float d = (stops[b + 1].h - h) / aa;
+        if (d < 1.f) {
+          float w = 0.5f + 0.5f * d, q[3];
+          slot(stops[b + 1].slot, q);
+          for (int k = 0; k < 3; k++) c[k] = q[k] + (c[k] - q[k]) * w;
+        }
+      }
+      lut_[1][i] = rgb565(c[0], c[1], c[2]);
+    }
+    // glitter colours: 8 rainbow tints x 8 brightness levels, white-hot at the peak
+    for (int k = 0; k < 8; k++)
+      for (int l = 0; l < 8; l++) {
+        float c[3];
+        const float v = (l + 1) / 8.f;
+        hsv(k / 8.f + hueT, 0.55f * (1.f - v * v), v, c);
+        spk_[k][l] = rgb565(c[0], c[1], c[2]);
+      }
+  }
+
+  // hue in cycles (wraps), s and v 0..1, output 0..255
+  static void hsv(float hue, float sat, float val, float* c) {
+    hue -= floorf(hue);
+    const float hh = hue * 6.f;
+    const int   sec = (int)hh;
+    const float f = hh - sec;
+    const float p = val * (1.f - sat), q = val * (1.f - sat * f), t = val * (1.f - sat * (1.f - f));
+    float r, g, b;
+    switch (sec) {
+      case 0: r = val; g = t; b = p; break;
+      case 1: r = q; g = val; b = p; break;
+      case 2: r = p; g = val; b = t; break;
+      case 3: r = p; g = q; b = val; break;
+      case 4: r = t; g = p; b = val; break;
+      default: r = val; g = p; b = q; break;
+    }
+    c[0] = r * 255.f; c[1] = g * 255.f; c[2] = b * 255.f;
   }
 
   int16_t   sinT_[SINN];
@@ -352,7 +455,9 @@ class Renderer {
   int16_t   UT_[NU][NLAYER];
   float     *P05_ = nullptr, *P08_ = nullptr, *P11_ = nullptr, *RW_ = nullptr;
   float     rotInner_ = 0.f, rotOuter_ = 0.f;
-  uint16_t  lut_[LUTN];
+  uint16_t  lut_[2][LUTN];   // per theme
+  uint16_t  spk_[8][8];      // glitter colours (night theme)
+  uint32_t  sparkT_ = 0;
   uint32_t* geo_ = nullptr;
   size_t    geoBytes_ = 0;
   int       rowOff_[QW];
@@ -360,7 +465,7 @@ class Renderer {
   int32_t   w1_ = 0, w2_ = 0, w3_ = 0, density_ = 0, lutOffset_ = 0;
   int       wipeRi_ = 0, wipeBand_ = 0;
   uint32_t  foldNew_ = 8, foldOld_ = 8;
-  uint16_t  inkColor_ = 0;
+  uint16_t  inkColor_[2] = {0, 0};
 };
 
 }  // namespace kaleido

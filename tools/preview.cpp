@@ -5,8 +5,8 @@
 // does, applies the round display mask, and writes raw RGB24 frames to stdout.
 //
 // Build:  clang++ -O2 -std=c++17 -I.. preview.cpp -o preview
-// Usage:  ./preview <seconds> <fps> [start_time] [touch] [mode] > frames.rgb
-//         mode = 0 kaleidoscope (default), 1 neon tunnel
+// Usage:  ./preview <seconds> <fps> [start_time] [touch] [theme] > frames.rgb
+//         theme = 0 classic (default), 1 night (black, rainbow, glitter)
 //         touch = 1 simulates a finger rubbing / tapping (see fakeFinger) and
 //         draws a translucent dot where it is.
 #include <stdio.h>
@@ -19,12 +19,9 @@
 #include "../spin.h"
 #include "../stretch.h"
 #include "../stretch.cpp"
-#include "../tunnel.h"
-#include "../tunnel.cpp"
 #include <math.h>
 
 static kaleido::Renderer R;
-static kaleido::Tunnel   U;
 static kaleido::Stir     S;
 static kaleido::Spin     W;
 static kaleido::Stretch  T;
@@ -81,8 +78,8 @@ int main(int argc, char** argv) {
   float fps     = argc > 2 ? atof(argv[2]) : 30.f;
   float t0      = argc > 3 ? atof(argv[3]) : 0.f;
   bool  touch   = argc > 4 && atoi(argv[4]) != 0;
-  int   mode    = argc > 5 ? atoi(argv[5]) : 0;  // 0 kaleidoscope, 1 tunnel
-  if (!R.begin(malloc) || !U.begin(R, malloc)) return 1;
+  int   theme   = argc > 5 ? atoi(argv[5]) : 0;  // 0 classic, 1 night
+  if (!R.begin(malloc)) return 1;
 
   std::vector<uint16_t> quad(240 * 240, 0);
   std::vector<uint8_t> frame(480 * 480 * 3);
@@ -107,15 +104,14 @@ int main(int argc, char** argv) {
       S.advance(1.0 / fps);
       W.advance((float)(1.0 / fps));
       R.setRotation(W.inner(), W.outer());
-      U.setRotation(W.inner(), W.outer());
       T.advance((float)(1.0 / fps));
-      if (mode) { U.prepareShape(S.shapeTime()); U.preparePalette(S.paletteTime()); }
-      else R.prepareFrame(S.shapeTime(), S.paletteTime());
+      R.prepareShape(S.shapeTime());
+      R.preparePalette(S.paletteTime(), theme);
     } else {
-      if (mode) { U.prepareShape(t0 + f / fps); U.preparePalette(t0 + f / fps); }
-      else R.prepareFrame(t0 + f / fps);
+      R.prepareShape(t0 + f / fps);
+      R.preparePalette(t0 + f / fps, theme);
     }
-    for (int y = 0; y < 240; y++) { if (mode) U.renderRow(quad.data(), y); else R.renderRow(quad.data(), y); }
+    for (int y = 0; y < 240; y++) R.renderRow(quad.data(), y, theme);
     bool stretching = false;
     if (touch) {
       float px, py;
