@@ -21,6 +21,7 @@
 #include <math.h>
 #include <stdint.h>
 #include <limits.h>
+#include "board_select.h"
 
 // On the ESP32 the warp loop lives in IRAM (like the renderer's), so it never
 // waits on flash while the patch is streamed out to PSRAM.
@@ -36,19 +37,26 @@ namespace kaleido {
 class Stretch {
  public:
   // ---- tuning ----
-  float centerX = 240.f, centerY = 240.f;  // screen centre (touch coordinates)
-  float rimRadius      = 130.f;  // touches starting farther out than this turn the rim instead
+  float centerX = WISP_SCREEN * 0.5f, centerY = WISP_SCREEN * 0.5f;  // screen centre (touch coordinates)
+  float rimRadius      = WISP_PX(130.f);  // touches starting farther out than this turn the rim instead
   // The stretched area is an ellipse around the finger, long along the drag
   // and narrower across it (cheaper to draw, and the stretch only needs room
   // along the drag). It grows with the stretch.
-  float length         = 92.f;   // px: largest half-length of the area (along the drag)
+  float length         = WISP_PX(92.f);  // px: largest half-length of the area (along the drag)
   float widthRatio     = 0.45f;  // half-width = this * half-length ...
-  float minWidth       = 34.f;   // ... but at least this (px)
-  float minLength      = 40.f;   // px: smallest half-length (slow drags)
+  float minWidth       = WISP_PX(34.f);  // ... but at least this (px)
+  float minLength      = WISP_PX(40.f);  // px: smallest half-length (slow drags)
   float lengthPerPull  = 1.75f;  // half-length grows with the stretch (keep >= 1.65, or it folds)
-  float maxPull        = 54.f;   // px: longest stretch (keep below ~0.6 * length)
+  float maxPull        = WISP_PX(54.f);  // px: longest stretch (keep below ~0.6 * length)
   float trailSeconds   = 0.35f;  // how long the stretch trails the finger (longer = longer streaks)
   float releaseSeconds = 0.10f;  // how quickly it relaxes after the finger lifts
+#if WISP_TOUCH_UNEVEN
+  // This touch controller reports every 17 or 33 ms, unevenly: glide between
+  // the reports so the stretch follows the finger smoothly.
+  float followSeconds  = 0.035f;
+#else
+  float followSeconds  = 0.025f;  // smooths the 100 Hz touch steps
+#endif
 
   // Feed a touch sample. dt = seconds since the previous sample.
   void touch(float dt, bool pressed, float x, float y) {
@@ -73,11 +81,20 @@ class Stretch {
   void advance(float dt) {
     if (dt <= 0.f) return;
     float tx = 0.f, ty = 0.f, tau = releaseSeconds;
-    if (dragging_) {
+    const bool dragging = dragging_;
+    if (dragging) {
       tx = fx_ - ax_; ty = fy_ - ay_;
-      tau = 0.025f;  // smooths the 100 Hz touch steps
+      tau = followSeconds;
+#if WISP_TOUCH_UNEVEN
+      if (!wasDragging_) { cx_ = fx_; cy_ = fy_; }  // a new drag starts under the finger
+      const float kc = 1.f - expf(-dt / followSeconds);
+      cx_ += (fx_ - cx_) * kc;
+      cy_ += (fy_ - cy_) * kc;
+#else
       cx_ = fx_; cy_ = fy_;
+#endif
     }
+    wasDragging_ = dragging;
     const float k = 1.f - expf(-dt / tau);
     px_ += (tx - px_) * k;
     py_ += (ty - py_) * k;
@@ -108,10 +125,11 @@ class Stretch {
  private:
   // written by touch()
   volatile bool  dragging_ = false;
-  volatile float fx_ = 240.f, fy_ = 240.f, ax_ = 240.f, ay_ = 240.f;
+  volatile float fx_ = WISP_SCREEN * 0.5f, fy_ = WISP_SCREEN * 0.5f, ax_ = WISP_SCREEN * 0.5f, ay_ = WISP_SCREEN * 0.5f;
   bool wasPressed_ = false;
   // written by advance()
-  float px_ = 0.f, py_ = 0.f, cx_ = 240.f, cy_ = 240.f;
+  float px_ = 0.f, py_ = 0.f, cx_ = WISP_SCREEN * 0.5f, cy_ = WISP_SCREEN * 0.5f;
+  bool  wasDragging_ = false;
 };
 
 // Resamples the stretched patch out of the rendered (mirrored) quadrant.
@@ -124,7 +142,7 @@ class Stretch {
 class StretchWarp {
  public:
   static constexpr int PATCH = 256;  // max patch width/height (patch buffer stride)
-  static constexpr int QW = 240, SCREEN = 480;
+  static constexpr int QW = WISP_QW, QS = WISP_QSTRIDE, SCREEN = WISP_SCREEN;
 
   // Sets up a frame. Returns false if there's nothing to stretch.
   bool prepare(float cx, float cy, float pullX, float pullY, float along, float across) {
@@ -159,6 +177,7 @@ class StretchWarp {
     gw_ = (w_ + G - 1) / G + 1;
     gh_ = (h_ + G - 1) / G + 1;
     int32_t lo = INT32_MAX, hi = INT32_MIN;
+    float far2 = 0.f;  // furthest node from the screen centre, squared (px)
     for (int m = 0; m < gh_; m++) {
       for (int k = 0; k < gw_; k++) {
         const float X = (float)(x0 + k * G), Y = (float)(y0 + m * G);
@@ -173,10 +192,19 @@ class StretchWarp {
         if (sy < lo) lo = sy;
         if (sx > hi) hi = sx;
         if (sy > hi) hi = sy;
+        const float ox = sx * (1.f / 256.f) - (QW - 0.5f), oy = sy * (1.f / 256.f) - (QW - 0.5f);
+        if (ox * ox + oy * oy > far2) far2 = ox * ox + oy * oy;
       }
     }
     // every sample well inside the screen: the per-pixel edge clamps can go
+#if WISP_PACKED_QUAD
+    // every sample (and its bilinear neighbours) well inside the circle: no row-length clamps
+    (void)lo; (void)hi;
+    inside_ = far2 <= (float)((QW - 4) * (QW - 4));
+#else
+    (void)far2;
     inside_ = lo >= 2 * 256 && hi <= (SCREEN - 3) * 256;
+#endif
     on_ = true;
     return true;
   }
@@ -197,7 +225,14 @@ class StretchWarp {
   static constexpr int G = 8;                            // grid spacing (px)
   static constexpr int GN = PATCH / G + 2;
   static constexpr uint32_t MASK = 0x07E0F81Fu;          // RGB565 spread for blending
-  static inline uint32_t spread(uint16_t c) { return (c | ((uint32_t)c << 16)) & MASK; }
+#if WISP_PIXEL_BE
+  // same values as below, without the byte swaps: [x:x] rotated by 8 is [rgb:rgb]
+  static inline uint32_t spread(uint32_t c) { c |= c << 16; return ((c >> 8) | (c << 24)) & MASK; }
+  static inline uint16_t unspread(uint32_t c) { c |= (c >> 16) | (c << 16); return (uint16_t)((c >> 8) | (c << 24)); }
+#else
+  static inline uint32_t spread(uint32_t c) { c = pixelToRgb(c); return (c | (c << 16)) & MASK; }
+  static inline uint16_t unspread(uint32_t c) { return rgbToPixel((c | (c >> 16)) & 0xFFFF); }
+#endif
 
   bool    on_ = false;
   int     x0_ = 0, y0_ = 0, w_ = 0, h_ = 0, gw_ = 0, gh_ = 0;

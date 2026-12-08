@@ -1,27 +1,40 @@
-// board.h - Waveshare ESP32-S3-Touch-LCD-2.1 display driver (480x480 ST7701, RGB565)
+// board.h - display and touch driver interface (one implementation per board)
 //
-// The panel runs in "no frame buffer" mode: the RGB peripheral streams out of two
-// small bounce buffers in internal SRAM, and an interrupt refills them by mirroring
-// a 240x240 quadrant image into full 480-pixel lines. Two quadrant buffers give
-// tear-free double buffering, with buffer swaps happening exactly at frame start.
+//   board.cpp            Waveshare ESP32-S3-Touch-LCD-2.1     (480x480 ST7701 RGB LCD)
+//   board_amoled175.cpp  Waveshare ESP32-S3-Touch-AMOLED-1.75 (466x466 CO5300 QSPI AMOLED)
+//
+// Both drivers show a mirrored quadrant image: the app renders one QWxQW
+// quadrant and the driver mirrors it into full screen lines on the way out.
+// Two quadrant buffers give tear-free double buffering.
+//
+// 2.1" LCD: the RGB panel runs in "no frame buffer" mode; it streams out of two
+// small bounce buffers in internal SRAM that an interrupt refills, and buffer
+// swaps happen exactly at frame start.
+// 1.75" AMOLED: the panel has its own frame memory; a task assembles mirrored
+// lines into DMA buffers and streams each finished frame over QSPI, timed
+// against the panel's tearing-effect signal so the update never shows a seam.
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
+#include "board_select.h"
 
 namespace board {
 
-static constexpr int W  = 480;
-static constexpr int H  = 480;
-static constexpr int QW = 240;
+static constexpr int W  = WISP_SCREEN;
+static constexpr int H  = WISP_SCREEN;
+static constexpr int QW = WISP_QW;
+static constexpr int QSTRIDE = WISP_QSTRIDE;  // quadrant buffer row stride (pixels)
 
+#if defined(WISP_BOARD_LCD21)
 // Pixel clock. 16 MHz with the porches below gives about 58.5 Hz refresh.
 static constexpr uint32_t PCLK_HZ = 16 * 1000 * 1000;
+#endif
 
-// Brings up the IO expander, the ST7701 controller, the RGB interface and the
-// backlight. Returns false if a memory allocation or driver call failed.
+// Brings up the display (and on the LCD board the IO expander and backlight).
+// Returns false if a memory allocation or driver call failed.
 bool begin(uint8_t backlightPercent = 100);
 
-// Quadrant buffer that is free to draw into (240x240 RGB565, row-major).
+// Quadrant buffer that is free to draw into (QWxQW RGB565, row stride QSTRIDE).
 // Upper-left of the quadrant is the screen centre; +x goes right, +y goes down.
 uint16_t* backBuffer();
 
@@ -38,22 +51,26 @@ void setBackPatch(int x0, int y0, int w, int h);
 
 // Hands the back buffer to the display. It's shown from the next refresh, then
 // this function returns once the previous front buffer is free to draw into again.
-// Blocks for at most one refresh period.
+// Blocks for at most a couple of refresh periods.
 void present();
 
-// Display refresh counter (incremented at the start of every scanned-out frame).
+// Display refresh counter (incremented at the start of every panel refresh).
 uint32_t refreshCount();
 
-// Refresh period in seconds, derived from the timing configuration.
+// Refresh period in seconds.
 float refreshPeriod();
 
 void setBacklight(uint8_t percent);
 
-// ---- touch (CST820 capacitive controller, single point) ----
+// Average time to send one frame to the panel, in ms (0 on boards that scan
+// out continuously).
+float transferMs();
+
+// ---- touch (single point; CST820 on the LCD, CST9217 on the AMOLED) ----
 // Call after begin(). Returns false if the controller doesn't answer.
 bool touchBegin();
 // Polls the controller. Returns true while a finger is down; x/y are screen
-// pixels (0..479). Takes ~0.2 ms (I2C), so call it from a low-priority task.
+// pixels (0..W-1). Takes ~0.2 ms (I2C), so call it from a low-priority task.
 bool touchRead(int& x, int& y);
 
 }  // namespace board

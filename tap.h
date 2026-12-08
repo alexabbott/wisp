@@ -9,16 +9,17 @@
 // only shared state is a counter of pending taps.
 #pragma once
 #include <stdint.h>
+#include "board_select.h"
 
 namespace kaleido {
 
 class Tap {
  public:
   // ---- tuning ----
-  float centerX = 240.f, centerY = 240.f;  // screen centre (touch coordinates)
-  float radius     = 72.f;   // tap must start this close to the centre (screen radius 240)
+  float centerX = WISP_SCREEN * 0.5f, centerY = WISP_SCREEN * 0.5f;  // screen centre (touch coordinates)
+  float radius     = WISP_PX(72.f);   // tap must start this close to the centre (72 of 240 px)
   float maxSeconds = 0.30f;  // longer presses are not taps
-  float maxMove    = 18.f;   // px: moving farther than this turns it into a drag
+  float maxMove    = WISP_PX(18.f);   // px: moving farther than this turns it into a drag
 
   // Feed a touch sample. dt = seconds since the previous sample.
   void touch(float dt, bool pressed, float x, float y) {

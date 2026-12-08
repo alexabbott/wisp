@@ -1,7 +1,13 @@
-# wisp — animated kaleidoscope for the Waveshare ESP32-S3-Touch-LCD-2.1
+# wisp — animated kaleidoscope for Waveshare ESP32-S3 round touch displays
 
-Draws full-resolution (480×480) animations on the round ST7701 panel.
-The frame rate is locked to the panel refresh, about 58 fps.
+Draws full-resolution kaleidoscope animations on a round touch screen, locked to the panel refresh. Two boards are supported:
+
+| Board | Display | Touch | Frame rate |
+|---|---|---|---|
+| **ESP32-S3-Touch-LCD-2.1** (default) | 480×480 ST7701 RGB LCD | CST820 | 58.5 fps (panel refresh) |
+| **ESP32-S3-Touch-AMOLED-1.75** | 466×466 CO5300 QSPI AMOLED | CST9217 | 59.4 fps idle (panel refresh), about 58.4–59 fps while stretching |
+
+Pick the board in `board_select.h` (see [Choosing a board](#choosing-a-board)).
 
 ## Themes
 **Tap the centre** of the screen to cycle through three colour themes of the same kaleidoscope. A tap is a short, still touch (under 0.3 s, moving less than 18 px) that starts within 72 px of the centre. The new theme grows out from the centre over the old one in a 0.6 s ring wipe. Tuning values are at the top of `tap.h`.
@@ -22,19 +28,22 @@ When you let go it eases back over about a second. Finger speed drives an "energ
 
 Only one quadrant is rendered and mirrored by the display. Because of that, the rotation is mirrored too: the X and Y axes act as kaleidoscope mirrors. The direction follows the quadrant your finger is in, so the pattern under your finger always moves with it.
 
-**Drag to stretch.** Drag a finger across the screen, starting anywhere inside the rim zone, and the pattern under it is pulled along behind the finger. The shapes there stretch out into teardrops and streaks. Nothing happens to a finger that is resting still: the stretch exists only while the finger moves and relaxes when it stops or lifts. Unlike everything else, the stretch is not mirrored. Only the area under the finger changes. A touch that starts near the rim turns the pattern instead. The stretched area is an ellipse that is long along the drag and narrower across it. It grows with drag speed, up to 92 px half-length with stretches of up to 54 px, and the frame rate stays at 58.5 fps. Tuning values are at the top of `stretch.h`.
+**Drag to stretch.** Drag a finger across the screen, starting anywhere inside the rim zone, and the pattern under it is pulled along behind the finger. The shapes there stretch out into teardrops and streaks. Nothing happens to a finger that is resting still: the stretch exists only while the finger moves and relaxes when it stops or lifts. Unlike everything else, the stretch is not mirrored. Only the area under the finger changes. A touch that starts near the rim turns the pattern instead. The stretched area is an ellipse that is long along the drag and narrower across it. It grows with drag speed, up to 92 px half-length with stretches of up to 54 px (scaled to the screen size on the AMOLED). On the LCD the frame rate stays at 58.5 fps; on the AMOLED a large, fast stretch drops about one frame in 60–100. Tuning values are at the top of `stretch.h`.
 
 ## Files
 | File | Purpose |
 |---|---|
-| `wisp.ino` | Setup and the dual-core render loop. Prints fps and render time to Serial every 2 s |
+| `wisp.ino` | Setup and the dual-core render loop. Prints fps and render time (and on the AMOLED the transfer time) to Serial every 2 s |
 | `kaleido.h` | Portable renderer (fixed-point, table driven). Renders one 240×240 quadrant |
 | `kaleido.cpp` | The per-pixel inner loop, the glitter pass (night and bubblegum) and the bubblegum heart lattice, kept in IRAM on the ESP32 |
 | `tap.h` | Touch interaction: tapping the centre switches themes (portable) |
 | `stir.h` | Touch interaction: rubbing/swiping speeds up the animation (portable) |
 | `spin.h` | Touch interaction: dragging around the rim turns and twists the pattern (portable) |
 | `stretch.h`, `stretch.cpp` | Touch interaction: dragging stretches the pattern under the finger. The resampling loop is in IRAM (portable) |
-| `board.h/.cpp` | Display driver: TCA9554 IO expander, ST7701 init over 9-bit SPI, RGB panel in bounce-buffer (`no_fb`) mode |
+| `board_select.h` | Which board to build for, and the per-board screen size, pixel byte order and quadrant layout |
+| `board.h` | Display and touch interface shared by both boards |
+| `board.cpp` | LCD-2.1 driver: TCA9554 IO expander, ST7701 init over 9-bit SPI, RGB panel in bounce-buffer (`no_fb`) mode, CST820 touch |
+| `board_amoled175.cpp` | AMOLED-1.75 driver: CO5300 over QSPI, frame transfer timed to the tearing-effect (TE) signal, CST9217 touch |
 | `tools/preview.cpp`, `tools/make_preview.py` | Host preview: renders the same code on your Mac to an mp4 |
 
 ## How it works
@@ -43,22 +52,45 @@ Only one quadrant is rendered and mirrored by the display. Because of that, the 
 - **Stretch overlay:** while you stretch, both cores resample an ellipse around the finger out of the finished quadrant. They use a coarse displacement grid with bilinear filtering where the content is stretched and nearest-pixel elsewhere. The result goes into a PSRAM patch (`board::backPatch()`, plus per-row spans), and the ISR copies the patch over the mirrored lines at its real, unmirrored position. The patch is double-buffered with the quadrant.
 - **Themes:** a theme only swaps the colour LUT the pixel loop reads, so the classic theme costs nothing extra. The night theme then runs a glitter pass over each row: one hash per 8×8 cell decides whether that cell holds a star, plus its twinkle phase, speed and rainbow tint. Only lit stars touch pixels, and they only brighten them (per-channel max). Night renders in about 14.0 ms per frame, compared with 13.1 ms for classic. Bubblegum bends the pattern with a heart lattice in log-polar coordinates (one heart per fold in square cells, so they keep their shape and grow towards the rim). An 8 KB table in internal SRAM holds the distance to the nearest heart. Each frame, every ring's table row and blend weight are worked out once (that is how the hearts flow outward), so the pixel loop only reads two neighbouring table rows and blends them. The result is added to the pattern value, which runs at quarter strength without its finest layer, and turns the colour bands into heart outlines. Then the same glitter pass as night runs with pastel tints. Bubblegum renders in about 14.1 ms. All three run at 58.5 fps.
 - **Tear-free:** the quadrant is double-buffered and swapped at vsync.
+- **AMOLED transfer:** the CO5300 keeps its own frame memory, so each frame is sent over 80 MHz QSPI (about 11.8 ms). A transfer task on core 0 mirrors the quadrant into 16-line chunks (two buffers in internal RAM, with the stretch patch applied) and DMAs them out. It starts each transfer at a moment, measured from the TE pin, when the write can't overtake or fall behind the panel's scan, so there's no tearing. Rendering of the next frame overlaps the transfer. Pixels are stored big-endian, as the panel wants them, and the quadrant rows are packed to the circle so both buffers fit in internal RAM.
 - **Dual core:** both cores render rows in parallel.
 - **Vsync-locked time:** animation time comes from the refresh counter, so motion stays smooth.
 
+## Choosing a board
+The LCD-2.1 is the default. To build for the AMOLED-1.75, uncomment `#define WISP_BOARD_AMOLED175` in `board_select.h`, or pass `-DWISP_BOARD_AMOLED175` to the compiler (see the command line below).
+
+On the AMOLED the touch panel is mounted rotated 180° relative to the display; `touchRead()` in `board_amoled175.cpp` corrects for it. Its touch controller also reports unevenly (every 17 or 33 ms), so on that board the stretch centre glides after the finger instead of jumping (`WISP_TOUCH_UNEVEN` in `board_select.h`, `followSeconds` in `stretch.h`).
+
 ## Arduino IDE settings
+Both boards:
 - Board: **ESP32S3 Dev Module** (esp32 core 3.x/4.x)
 - PSRAM: **OPI PSRAM**
 - Flash Size: **16MB**
 - Partition: any 16MB scheme (e.g. *3MB APP/9.9MB FATFS*)
 - CPU: **240 MHz**
+
+LCD-2.1:
 - USB CDC On Boot: **Disabled** (the USB port is a CH343 USB-UART bridge; Serial at 115200)
 
-To build and flash from the command line:
+AMOLED-1.75 (its only USB port is the ESP32-S3's own):
+- USB Mode: **USB-OTG (TinyUSB)**
+- USB CDC On Boot: **Enabled**
+- Upload Mode: **USB-OTG CDC (TinyUSB)**
+
+The default USB mode ("Hardware CDC and JTAG") floods core 0 with interrupts while the display transfers run, which drops frames and stalls serial, so the AMOLED needs TinyUSB.
+
+To build and flash from the command line, LCD-2.1:
 ```sh
 arduino-cli compile --fqbn esp32:esp32:esp32s3:PSRAM=opi,FlashSize=16M,CDCOnBoot=default,PartitionScheme=app3M_fat9M_16MB,CPUFreq=240 .
 arduino-cli upload  --fqbn esp32:esp32:esp32s3:PSRAM=opi,FlashSize=16M,CDCOnBoot=default,PartitionScheme=app3M_fat9M_16MB,CPUFreq=240 -p /dev/cu.usbmodemXXXX .
 ```
+AMOLED-1.75:
+```sh
+FQBN=esp32:esp32:esp32s3:PSRAM=opi,FlashSize=16M,USBMode=default,UploadMode=cdc,CDCOnBoot=cdc,PartitionScheme=app3M_fat9M_16MB,CPUFreq=240
+arduino-cli compile --fqbn $FQBN --build-property "compiler.cpp.extra_flags=-DWISP_BOARD_AMOLED175" .
+arduino-cli upload  --fqbn $FQBN -p /dev/cu.usbmodemXXXX .
+```
+If the upload can't find the board, hold BOOT, tap RESET, release BOOT, and upload again.
 
 ## Tweaking (`kaleido.h`)
 - `speed`: global animation speed multiplier

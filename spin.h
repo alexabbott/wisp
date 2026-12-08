@@ -15,14 +15,15 @@
 // only writes grab state, advance() only writes the rotation it outputs.
 #pragma once
 #include <math.h>
+#include "board_select.h"
 
 namespace kaleido {
 
 class Spin {
  public:
   // ---- tuning ----
-  float centerX = 240.f, centerY = 240.f;  // screen centre (touch coordinates)
-  float rimRadius      = 130.f;  // touches starting farther out than this grab the rim (screen radius 240)
+  float centerX = WISP_SCREEN * 0.5f, centerY = WISP_SCREEN * 0.5f;  // screen centre (touch coordinates)
+  float rimRadius      = WISP_PX(130.f);  // touches starting farther out than this grab the rim (130 of 240 px)
   float followSeconds  = 0.035f; // smoothing of the rim following the finger
   float coastSeconds   = 1.6f;   // how long a flick keeps spinning after release
   float maxCoastSpeed  = 14.f;   // rad/s cap for flicks

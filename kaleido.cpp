@@ -59,10 +59,12 @@ KALEIDO_HOT void Renderer::renderSpan(const uint32_t* g, uint16_t* out, int x0, 
 
 // brighten only (per-channel max), so glitter never darkens the colours
 static inline uint16_t maxRGB(uint32_t c, uint32_t s) {
+  c = pixelToRgb(c);
+  s = pixelToRgb(s);
   const uint32_t r = (c & 0xF800) > (s & 0xF800) ? (c & 0xF800) : (s & 0xF800);
   const uint32_t g = (c & 0x07E0) > (s & 0x07E0) ? (c & 0x07E0) : (s & 0x07E0);
   const uint32_t b = (c & 0x001F) > (s & 0x001F) ? (c & 0x001F) : (s & 0x001F);
-  return (uint16_t)(r | g | b);
+  return rgbToPixel(r | g | b);
 }
 
 // Glitter pass over a finished row (night and bubblegum). Each 8x8 cell gets one

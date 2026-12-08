@@ -41,7 +41,15 @@ inline void StretchWarp::warpSpan(const uint16_t* quad, uint16_t* out, int row, 
           if (ix > QW - 1) ix = QW - 1;
           if (iy > QW - 1) iy = QW - 1;
         }
-        out[i] = quad[iy * QW + ix];
+#if WISP_PACKED_QUAD
+        {  // packed rows: past the row's end is the black pad
+          const uint32_t rw = quadlayout::g_row[iy];
+          const int len = (int)(rw >> 24);
+          out[i] = quad[(rw & 0xFFFFFF) + (!CLAMP || ix < len ? ix : len)];
+        }
+#else
+        out[i] = quad[iy * QS + ix];
+#endif
       }
       continue;
     }
@@ -58,13 +66,28 @@ inline void StretchWarp::warpSpan(const uint16_t* quad, uint16_t* out, int row, 
         if (ix > QW - 2) { ix = QW - 2; wx = 31; }
         if (iy > QW - 2) { iy = QW - 2; wy = 31; }
       }
-      const uint16_t* p = quad + iy * QW + ix;
+#if WISP_PACKED_QUAD
+      const uint32_t r0 = quadlayout::g_row[iy], r1 = quadlayout::g_row[iy + 1];
+      const int l0 = (int)(r0 >> 24), l1 = (int)(r1 >> 24);
+      const uint16_t* p0 = quad + (r0 & 0xFFFFFF);
+      const uint16_t* p1 = quad + (r1 & 0xFFFFFF);
+      const int ix1 = ix + 1;
+      uint32_t c00, c01, c10, c11;
+      if (CLAMP) {
+        c00 = spread(p0[ix < l0 ? ix : l0]); c01 = spread(p0[ix1 < l0 ? ix1 : l0]);
+        c10 = spread(p1[ix < l1 ? ix : l1]); c11 = spread(p1[ix1 < l1 ? ix1 : l1]);
+      } else {
+        c00 = spread(p0[ix]); c01 = spread(p0[ix1]); c10 = spread(p1[ix]); c11 = spread(p1[ix1]);
+      }
+#else
+      const uint16_t* p = quad + iy * QS + ix;
       const uint32_t c00 = spread(p[0]), c01 = spread(p[1]);
-      const uint32_t c10 = spread(p[QW]), c11 = spread(p[QW + 1]);
+      const uint32_t c10 = spread(p[QS]), c11 = spread(p[QS + 1]);
+#endif
       const uint32_t top = ((c00 * (32 - wx) + c01 * wx) >> 5) & MASK;
       const uint32_t bot = ((c10 * (32 - wx) + c11 * wx) >> 5) & MASK;
       const uint32_t c   = ((top * (32 - wy) + bot * wy) >> 5) & MASK;
-      out[i] = (uint16_t)(c | (c >> 16));
+      out[i] = unspread(c);
     }
   }
 }

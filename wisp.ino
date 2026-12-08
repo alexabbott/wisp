@@ -1,11 +1,23 @@
-// wisp - animated kaleidoscope for the Waveshare ESP32-S3-Touch-LCD-2.1
+// wisp - animated kaleidoscope for Waveshare ESP32-S3 round touch displays
+//
+// Supported boards (pick one in board_select.h; the 2.1" LCD is the default):
+//   ESP32-S3-Touch-LCD-2.1      480x480 RGB LCD
+//   ESP32-S3-Touch-AMOLED-1.75  466x466 QSPI AMOLED  (#define WISP_BOARD_AMOLED175)
 //
 // Arduino IDE settings (Tools menu):
 //   Board:            ESP32S3 Dev Module
 //   PSRAM:            OPI PSRAM
 //   Flash Size:       16MB (128Mb)
 //   CPU Frequency:    240MHz
-//   USB CDC On Boot:  Disabled  (Serial log goes via the CH343 USB-UART port)
+//   Partition Scheme: any 16MB scheme (e.g. 3MB APP/9.9MB FATFS)
+//   LCD-2.1:
+//     USB CDC On Boot:  Disabled  (Serial log goes via the CH343 USB-UART port)
+//   AMOLED-1.75 (the only USB port is the ESP32-S3's own):
+//     USB Mode:         USB-OTG (TinyUSB)
+//     USB CDC On Boot:  Enabled
+//     Upload Mode:      USB-OTG CDC (TinyUSB)
+//     The default "Hardware CDC and JTAG" USB mode floods core 0 with interrupts
+//     while the display transfers run, so frames drop and serial stalls.
 //
 // Files:
 //   kaleido.h   the renderer, with three colour themes (portable; also used by tools/preview.cpp)
@@ -13,11 +25,14 @@
 //   stir.h      touch: rub / swipe to speed the animation up
 //   spin.h      touch: drag around the rim to turn (and twist) the pattern
 //   stretch.h   touch: drag inside the screen to stretch the pattern under the finger
-//   board.*     display bring-up and tear-free scan-out
+//   board_select.h      which board to build for
+//   board.h             display and touch interface
+//   board.cpp           LCD-2.1 driver (tear-free RGB scan-out)
+//   board_amoled175.cpp AMOLED-1.75 driver (QSPI transfer timed to the tearing signal)
 //
-// Rendering is split across both CPU cores. Each frame is rendered at 480x480
-// (one quadrant computed, mirrored by the scan-out) and shown in sync with the
-// ~58.5 Hz panel refresh.
+// Rendering is split across both CPU cores. Each frame is rendered at full
+// screen size (one quadrant computed, mirrored on the way to the panel) and
+// shown in sync with the panel refresh.
 #include <Arduino.h>
 #include <atomic>
 #include "esp_heap_caps.h"
@@ -79,16 +94,24 @@ static void renderRows(uint16_t* buf) {
     const int x1 = kaleido::Renderer::firstAtLeast(g, n, wipe - band + 1);
     const int x2 = kaleido::Renderer::firstAtLeast(g, n, wipe + band);
     renderRange(mode, buf, y, 0, x1);
-    for (int x = x1; x < x2; x++) buf[y * kaleido::QW + x] = 0;
+    for (int x = x1; x < x2; x++) buf[quadRow(y) + x] = 0;
     renderRange(prev, buf, y, x2, n);
   }
 }
 
+// The palette LUT(s) are built in slices shared by both cores: core 0 starts
+// at once, core 1 joins when it has prepared the shape.
+static constexpr int kPalSlice = 64, kPalSlices = kaleido::LUTN / kPalSlice;
+static std::atomic<int> s_nextPal{0};
+static volatile int     s_palJobs = 1;  // 1 = current theme, 2 = also the old one (wipe)
+
 static void preparePalettes(double t) {
-  const int mode = s_mode, prev = s_prevMode;
-  const bool both = s_wipeRi >= 0 && prev != mode;
-  R.preparePalette(t, mode);
-  if (both) R.preparePalette(t, prev);
+  const int mode = s_mode, prev = s_prevMode, jobs = s_palJobs;
+  int k;
+  while ((k = s_nextPal.fetch_add(1, std::memory_order_relaxed)) < jobs * kPalSlices) {
+    const int i0 = (k % kPalSlices) * kPalSlice;
+    R.preparePalette(t, k < kPalSlices ? mode : prev, i0, i0 + kPalSlice);
+  }
 }
 
 static void stretchRows() {
@@ -145,8 +168,11 @@ static void renderTask(void*) {
     const bool stretching = board::backPatch() && X.prepare(T.centreX(), T.centreY(), px, py, along, across);
     lastTarget = target;
     s_paletteT = S.paletteTime();
+    s_palJobs = (s_wipeRi >= 0 && s_prevMode != s_mode) ? 2 : 1;
+    s_nextPal.store(0, std::memory_order_release);
     xTaskNotify(s_workerTask, JOB_PALETTE, eSetValueWithOverwrite);
     R.prepareShape(S.shapeTime());
+    preparePalettes(s_paletteT);
     xSemaphoreTake(s_workerDone, portMAX_DELAY);
     s_prepUsAccum = s_prepUsAccum + (micros() - t0);
 
@@ -216,6 +242,10 @@ void setup() {
     Serial.println("Out of memory for geometry table");
     for (;;) delay(1000);
   }
+#if WISP_PACKED_QUAD
+  for (int y = 0; y < kaleido::QW; y++)
+    if (R.rowLength(y) > quadLen(y)) { Serial.printf("quadrant layout mismatch at row %d\n", y); break; }
+#endif
   Serial.printf("geometry table: %u bytes, free internal: %u, free PSRAM: %u\n",
                 (unsigned)R.geometryBytes(),
                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
@@ -232,20 +262,27 @@ void setup() {
   Serial.printf("running; free internal: %u\n", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
 }
 
-void loop() {
+static void printStats() {
   static uint32_t lastMs = 0, lastFrames = 0, lastUs = 0, lastPrep = 0;
-  delay(2000);
   uint32_t now = millis();
   uint32_t f = s_frames, us = s_renderUsAccum, pu = s_prepUsAccum;
   uint32_t df = f - lastFrames;
   if (df) {
-    Serial.printf("fps: %.1f  render: %.2f ms/frame (prepare %.2f)  theme: %s  folds: %d\n",
+    Serial.printf("fps: %.1f  render: %.2f ms/frame (prepare %.2f)  theme: %s  folds: %d",
                   df * 1000.0f / (now - lastMs), (us - lastUs) / 1000.0f / df,
                   (pu - lastPrep) / 1000.0f / df, kThemeNames[s_mode], R.foldCount());
+    const float xfer = board::transferMs();
+    if (xfer > 0.f) Serial.printf("  transfer: %.2f ms", xfer);
+    Serial.println();
     Serial.printf("  touch energy: %.2f  rim: %.2f rad (twist %.2f)%s%s\n", S.energy(), W.outer(),
                   W.outer() - W.inner(), W.grabbing() ? "  [turning]" : "", T.dragging() ? "  [stretching]" : "");
   } else {
     Serial.printf("no frames yet (refresh count %u)\n", (unsigned)board::refreshCount());
   }
   lastMs = now; lastFrames = f; lastUs = us; lastPrep = pu;
+}
+
+void loop() {
+  delay(2000);
+  printStats();
 }

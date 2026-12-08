@@ -11,6 +11,7 @@
 // so changes in speed never cause jumps in the image.
 #pragma once
 #include <math.h>
+#include "board_select.h"
 
 namespace kaleido {
 
@@ -19,7 +20,7 @@ class Stir {
   // ---- tuning ----
   float holdEnergy    = 0.35f;   // energy while a finger simply rests on the screen
   float turnEnergy    = 0.10f;   // energy while the finger is turning the rim
-  float fullSpeedPx   = 900.f;   // finger speed (px/s) that gives full energy
+  float fullSpeedPx   = WISP_PX(900.f);   // finger speed (px/s) that gives full energy
   float attackSeconds = 0.08f;   // how fast energy rises
   float releaseSeconds= 0.9f;    // how fast it settles after letting go
   float shapeBoost    = 2.6f;    // shape clock runs up to (1 + shapeBoost)x

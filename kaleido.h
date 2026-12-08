@@ -5,9 +5,9 @@
 //
 // How it renders fast:
 //   * The image has N-fold mirror symmetry with N even, which means it is also
-//     mirror-symmetric about the X and Y axes. Only one 240x240 quadrant is
-//     rendered; the display driver mirrors it to the full 480x480 screen while
-//     scanning out.
+//     mirror-symmetric about the X and Y axes. Only one quadrant (240x240 on
+//     the 480x480 screen) is rendered; the display driver mirrors it to the
+//     full screen while sending it out.
 //   * Each pixel's polar coordinates (radius, angle) are precomputed once.
 //   * The field is a sum of domain-warped sine layers, each of the form
 //     sin(RadialTable[r] + AngularTable[u] + warp). Both tables are rebuilt every
@@ -24,6 +24,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <math.h>
+#include "board_select.h"
 
 // On the ESP32 the hot pixel loop lives in IRAM so it never waits on the flash
 // cache (which it shares with the PSRAM geometry reads).
@@ -36,7 +37,8 @@
 
 namespace kaleido {
 
-static constexpr int   QW      = 240;          // quadrant width/height (screen is 480x480)
+static constexpr int   QW      = WISP_QW;      // quadrant width/height (240 on the 480x480 screen)
+static constexpr int   QSTRIDE = WISP_QSTRIDE; // quadrant buffer row stride (pixels)
 static constexpr int   RSUB    = 4;            // radius sub-pixel resolution (1/4 px)
 static constexpr int   NR      = QW * RSUB + 2;
 static constexpr int   NU      = 512;          // angular samples across half a wedge
@@ -78,7 +80,26 @@ static inline uint16_t rgb565(float r, float g, float b) {
   if (R < 0) R = 0; if (R > 255) R = 255;
   if (G < 0) G = 0; if (G > 255) G = 255;
   if (B < 0) B = 0; if (B > 255) B = 255;
-  return (uint16_t)(((R & 0xF8) << 8) | ((G & 0xFC) << 3) | (B >> 3));
+  return rgbToPixel(((R & 0xF8) << 8) | ((G & 0xFC) << 3) | (B >> 3));
+}
+
+// lrintf() without the library call: the same round-half-even result for
+// |x| < 2^22 (adding 1.5 * 2^23 leaves the rounded integer in the mantissa).
+static inline int32_t rintFast(float x) {
+#if defined(__XTENSA__)
+  __asm__("" : "+f"(x));  // keep x rounded (no fused multiply-add into the sum below)
+#endif
+  if (!(x > -4194304.f && x < 4194304.f)) return (int32_t)lrintf(x);
+  const float y = x + 12582912.f;
+  int32_t i;
+  memcpy(&i, &y, sizeof(i));
+  return i - 0x4B400000;
+}
+
+// floorf() without the library call, for |x| < 2^31.
+static inline float floorFast(float x) {
+  const float f = (float)(int32_t)x;
+  return f > x ? f - 1.f : f;
 }
 
 static inline float smooth01(float x) {
@@ -145,7 +166,8 @@ class Renderer {
       // bubblegum heart lattice: rings are spaced by log radius, so the hearts
       // keep their shape and grow outward (frozen inside heartCore: a star)
       const float rpx = (float)i / RSUB;
-      LNR_[i] = logf(rpx > heartCore ? rpx : heartCore) * (HPW / kTwoPi);  // rings, before x fold
+      const float core = heartCore * ((float)QW / 240.f);  // heartCore is tuned for the 480 px screen
+      LNR_[i] = logf(rpx > core ? rpx : core) * (HPW / kTwoPi);  // rings, before x fold
       RE_[i][6] = RE_[i][7] = 0;
     }
 
@@ -166,6 +188,9 @@ class Renderer {
         geo_[rowOff_[y] + x] = (uint32_t)ri | ((uint32_t)t16 << 16);
       }
     }
+    bub_ = (BubEntry*)alloc(LUTN * sizeof(BubEntry));
+    if (!bub_) return false;
+    buildBubbleCache();
     return true;
   }
 
@@ -193,10 +218,12 @@ class Renderer {
   // theme has its own LUT, so two can be prepared for the same frame (used while
   // wiping between themes).
   static constexpr int NTHEMES = 3;
-  void preparePalette(double tSeconds, int theme = 0) {
-    if (theme == 1)      buildNight(tSeconds * speed);
-    else if (theme == 2) buildBubble(tSeconds * speed);
-    else                 buildPalette(tSeconds * speed);
+  // [i0, i1) selects a slice of the LUT, so both cores can share the work; the
+  // slice starting at 0 also sets the theme's per-frame extras (ink, glitter).
+  void preparePalette(double tSeconds, int theme = 0, int i0 = 0, int i1 = LUTN) {
+    if (theme == 1)      buildNight(tSeconds * speed, i0, i1);
+    else if (theme == 2) buildBubble(tSeconds * speed, i0, i1);
+    else                 buildPalette(tSeconds * speed, i0, i1);
   }
 
   void prepareShape(double tSeconds) {
@@ -245,7 +272,7 @@ class Renderer {
       const uint32_t rq = (uint32_t)(int32_t)(LNR_[i] * (i < wipeRi_ ? hqNew : hqOld)) - hflow;
       RE_[i][6] = (uint16_t)(((rq >> 10) & (HTY - 1)) * HTX);
       RE_[i][7] = (uint16_t)((rq >> 2) & 255);  // blend towards the next row
-      RE_[i][5] = (uint16_t)(rotIn + (uint32_t)(int32_t)lrintf(rotD * RW_[i]));
+      RE_[i][5] = (uint16_t)(rotIn + (uint32_t)rintFast(rotD * RW_[i]));
       const float p0 = P05_[i], p1 = P08_[i], p2 = P11_[i];
       const float rr = p1 + gs * 0.5f * (p2 - p0) + gs * gs * 0.5f * (p2 - 2.f * p1 + p0);
       for (int k = 0; k < NLAYER; k++) {
@@ -275,14 +302,14 @@ class Renderer {
     lutOffset_ = (int32_t)(95.f + 55.f * osc(0.135, 0.0) + 30.f * osc(0.305, 1.0));
   }
 
-  // Renders one quadrant row qy (0..239) into quad[qy*240 .. +239].
+  // Renders one quadrant row qy (0..QW-1) into quad[quadRow(qy) ..].
   // Thread-safe across rows: call from multiple cores with different rows.
   inline void renderRow(uint16_t* quad, int qy, int theme = 0) const { renderRowRange(quad, qy, 0, rowLen_[qy], theme); }
 
   // Renders only pixels [xa, xb) of quadrant row qy (used for theme transitions).
   inline void renderRowRange(uint16_t* quad, int qy, int xa, int xb, int theme = 0) const {
     const uint32_t* g   = geo_ + rowOff_[qy];
-    uint16_t*       out = quad + qy * QW;
+    uint16_t*       out = quad + quadRow(qy);
     if (wipeBand_ == 0) { span(g, out, xa, xb, foldNew_, theme, qy); return; }
     // Symmetry transition: radius increases along the row, so the row splits into
     // [new fold | dark ring | old fold] spans.
@@ -332,11 +359,11 @@ class Renderer {
 
   // cos(2*pi*x) via the integer sine table (x in cycles)
   inline float fastCos(float x) const {
-    int i = (int)lrintf(x * SINN) + SINN / 4;
+    int i = (int)rintFast(x * SINN) + SINN / 4;
     return sinT_[i & (SINN - 1)] * (1.f / 4096.f);
   }
 
-  void buildPalette(double t) {
+  void buildPalette(double t, int i0, int i1) {
     long  idx = (long)floor(t / paletteSeconds);
     float pt  = (float)(t - (double)idx * paletteSeconds);
     float mix = smooth01(pt / fadeSeconds);
@@ -361,9 +388,9 @@ class Renderer {
     };
     float cols[5][3];
     for (int s = 0; s < 5; s++) slotColor(s, cols[s]);
-    inkColor_[0] = rgb565(cols[2][0], cols[2][1], cols[2][2]);
+    if (i0 == 0) inkColor_[0] = rgb565(cols[2][0], cols[2][1], cols[2][2]);
 
-    for (int i = 0; i < LUTN; i++) {
+    for (int i = i0; i < i1; i++) {
       float x = (float)i / LUTN;
       float h = x < 0.5f ? x * 2.f : (1.f - x) * 2.f;
       // find band and blend with the previous one near the boundary
@@ -371,7 +398,7 @@ class Renderer {
       while (b + 1 < NS && h >= stops[b + 1].h) b++;
       float c[3] = {cols[stops[b].slot][0], cols[stops[b].slot][1], cols[stops[b].slot][2]};
       // blend across lower edge
-      if (b > 0) {
+      if (b > 0 && h - stops[b].h < aa) {  // (pre-test skips the slow divide)
         float d = (h - stops[b].h) / aa;
         if (d < 1.f) {
           float w = 0.5f + 0.5f * d;
@@ -380,7 +407,7 @@ class Renderer {
         }
       }
       // blend across upper edge
-      if (b + 1 < NS) {
+      if (b + 1 < NS && stops[b + 1].h - h < aa) {
         float d = (stops[b + 1].h - h) / aa;
         if (d < 1.f) {
           float w = 0.5f + 0.5f * d;
@@ -395,11 +422,13 @@ class Renderer {
   // Night theme: the same band layout as the classic palette, but on black, with
   // rainbow fills whose hues slide continuously, glowing rims and, in the hot
   // loop, twinkling glitter.
-  void buildNight(double t) {
+  void buildNight(double t, int i0, int i1) {
     const float hueT = (float)fmod(t * nightHueSpeed, 1.0);
     // glitter clock: one full twinkle cycle every sparkleSeconds (wraps at 2^32)
-    sparkT_ = (uint32_t)(int64_t)(fmod(t / sparkleSeconds, 1.0) * 4294967296.0);
-    inkColor_[1] = 0;
+    if (i0 == 0) {
+      sparkT_ = (uint32_t)(int64_t)(fmod(t / sparkleSeconds, 1.0) * 4294967296.0);
+      inkColor_[1] = 0;
+    }
 
     struct Stop { float h; int slot; };  // slot: 0 bg 1 rim 2 ink 3 fill 4 accent
     static const Stop stops[] = {
@@ -407,7 +436,7 @@ class Renderer {
     };
     static const int NS = sizeof(stops) / sizeof(stops[0]);
     const float aa = 0.012f;
-    for (int i = 0; i < LUTN; i++) {
+    for (int i = i0; i < i1; i++) {
       const float x = (float)i / LUTN;
       const float h = x < 0.5f ? x * 2.f : (1.f - x) * 2.f;
       // colour of each slot at this LUT position (hue follows x, so neighbouring
@@ -429,7 +458,7 @@ class Renderer {
       while (b + 1 < NS && h >= stops[b + 1].h) b++;
       float c[3];
       slot(stops[b].slot, c);
-      if (b > 0) {
+      if (b > 0 && h - stops[b].h < aa) {  // (pre-test skips the slow divide)
         float d = (h - stops[b].h) / aa;
         if (d < 1.f) {
           float w = 0.5f + 0.5f * d, p[3];
@@ -437,7 +466,7 @@ class Renderer {
           for (int k = 0; k < 3; k++) c[k] = p[k] + (c[k] - p[k]) * w;
         }
       }
-      if (b + 1 < NS) {
+      if (b + 1 < NS && stops[b + 1].h - h < aa) {
         float d = (stops[b + 1].h - h) / aa;
         if (d < 1.f) {
           float w = 0.5f + 0.5f * d, q[3];
@@ -447,6 +476,7 @@ class Renderer {
       }
       lut_[1][i] = rgb565(c[0], c[1], c[2]);
     }
+    if (i0 != 0) return;
     // glitter colours: 8 rainbow tints x 8 brightness levels, white-hot at the peak
     for (int k = 0; k < 8; k++)
       for (int l = 0; l < 8; l++) {
@@ -461,25 +491,19 @@ class Renderer {
   // breathe between hot pink and lavender, pastel accents and a pearly sheen
   // sliding through the bands. The hot loop bends the pattern into hearts and
   // adds pastel glitter.
-  void buildBubble(double t) {
+  void buildBubble(double t, int i0, int i1) {
     const float mixT  = (float)fmod(t / bubbleMixSeconds, 1.0);
     const float pearl = (float)fmod(t / pearlSeconds, 1.0);
     // same glitter clock as the night theme
-    sparkT_ = (uint32_t)(int64_t)(fmod(t / sparkleSeconds, 1.0) * 4294967296.0);
+    if (i0 == 0) sparkT_ = (uint32_t)(int64_t)(fmod(t / sparkleSeconds, 1.0) * 4294967296.0);
 
     static const float BG[3] = {255, 206, 230}, RIM[3] = {255, 250, 255}, INK[3] = {205, 60, 150};
     static const float PINK[3] = {255, 70, 165}, PURPLE[3] = {160, 100, 250};
-    inkColor_[2] = rgb565(INK[0], INK[1], INK[2]);
+    if (i0 == 0) inkColor_[2] = rgb565(INK[0], INK[1], INK[2]);
 
-    struct Stop { float h; int slot; };  // slot: 0 bg 1 rim 2 ink 3 fill 4 accent
-    static const Stop stops[] = {
-      {0.00f, 0}, {0.36f, 1}, {0.43f, 2}, {0.52f, 3}, {0.72f, 2}, {0.80f, 4}, {0.92f, 2},
-    };
-    static const int NS = sizeof(stops) / sizeof(stops[0]);
-    const float aa = 0.03f;  // softer band edges than the other themes
-    for (int i = 0; i < LUTN; i++) {
+    for (int i = i0; i < i1; i++) {
       const float x = (float)i / LUTN;
-      const float h = x < 0.5f ? x * 2.f : (1.f - x) * 2.f;
+      const BubEntry e = bub_[i];  // band, edge blend and fill highlight (see buildBubbleCache)
       auto slot = [&](int sl, float* c) {
         const float* src = sl == 0 ? BG : sl == 1 ? RIM : INK;
         if (sl == 4) {  // accent: pastels (mint, sky, peach, lilac) drifting through the bands
@@ -488,41 +512,25 @@ class Renderer {
         }
         if (sl == 3) {  // fill: pink <-> purple, varying across the bands and in time
           const float m = 0.5f + 0.5f * fastCos(x * 3.f + mixT - 0.25f);  // sin, via the table
-          float u = (h - 0.52f) / 0.20f;  // 0..1 across the band
-          u = u < 0.f ? 0.f : u > 1.f ? 1.f : u;
-          const float lift = 0.22f * fastCos(0.5f * u - 0.25f);  // soft highlight, sin(pi u)
           for (int k = 0; k < 3; k++) {
             const float v = PINK[k] + (PURPLE[k] - PINK[k]) * m;
-            c[k] = v + (255.f - v) * lift;
+            c[k] = v + (255.f - v) * e.lift;
           }
           return;
         }
         for (int k = 0; k < 3; k++) c[k] = src[k];
       };
-      int b = 0;
-      while (b + 1 < NS && h >= stops[b + 1].h) b++;
       float c[3];
-      slot(stops[b].slot, c);
-      if (b > 0) {
-        float d = (h - stops[b].h) / aa;
-        if (d < 1.f) {
-          float w = 0.5f + 0.5f * d, p[3];
-          slot(stops[b - 1].slot, p);
-          for (int k = 0; k < 3; k++) c[k] = p[k] + (c[k] - p[k]) * w;
-        }
-      }
-      if (b + 1 < NS) {
-        float d = (stops[b + 1].h - h) / aa;
-        if (d < 1.f) {
-          float w = 0.5f + 0.5f * d, q[3];
-          slot(stops[b + 1].slot, q);
-          for (int k = 0; k < 3; k++) c[k] = q[k] + (c[k] - q[k]) * w;
-        }
+      slot(e.slot, c);
+      if (e.next != 0xFF) {  // soft edge: blend towards the neighbouring band
+        float p[3];
+        slot(e.next, p);
+        for (int k = 0; k < 3; k++) c[k] = p[k] + (c[k] - p[k]) * e.w;
       }
       // pearly sheen: a soft iridescent highlight sliding through the bands (not on ink)
-      if (stops[b].slot != 2) {
+      if (e.slot != 2) {
         float d = x - pearl;
-        d -= floorf(d + 0.5f);
+        d -= floorFast(d + 0.5f);
         const float sh = (d < 0.12f && d > -0.12f) ? 0.55f * expf(-(d * d) * (1.f / (0.035f * 0.035f))) : 0.f;
         if (sh > 0.004f) {
           float ir[3];
@@ -532,6 +540,7 @@ class Renderer {
       }
       lut_[2][i] = rgb565(c[0], c[1], c[2]);
     }
+    if (i0 != 0) return;
     // glitter colours: 8 pastel tints (pink, lilac, sky, mint, peach...) x 8
     // brightness levels, rising to white at the peak. On the light background
     // they only show where they are brighter than the colours below them.
@@ -546,6 +555,39 @@ class Renderer {
         for (int q = 0; q < 3; q++) c[q] = (TINT[k][q] + (255.f - TINT[k][q]) * w) * (0.55f + 0.45f * v);
         spk_[1][k][l] = rgb565(c[0], c[1], c[2]);
       }
+  }
+
+  // The time-independent part of the bubblegum palette, per LUT entry: which
+  // band it is in, the soft-edge blend with a neighbouring band (bands are
+  // wider than two edges, so at most one applies) and the fill highlight.
+  void buildBubbleCache() {
+    struct Stop { float h; int slot; };  // slot: 0 bg 1 rim 2 ink 3 fill 4 accent
+    static const Stop stops[] = {
+      {0.00f, 0}, {0.36f, 1}, {0.43f, 2}, {0.52f, 3}, {0.72f, 2}, {0.80f, 4}, {0.92f, 2},
+    };
+    static const int NS = sizeof(stops) / sizeof(stops[0]);
+    const float aa = 0.03f;  // softer band edges than the other themes
+    for (int i = 0; i < LUTN; i++) {
+      const float x = (float)i / LUTN;
+      const float h = x < 0.5f ? x * 2.f : (1.f - x) * 2.f;
+      BubEntry& e = bub_[i];
+      int b = 0;
+      while (b + 1 < NS && h >= stops[b + 1].h) b++;
+      e.slot = (uint8_t)stops[b].slot;
+      e.next = 0xFF;
+      e.w = 1.f;
+      if (b > 0 && h - stops[b].h < aa) {
+        float d = (h - stops[b].h) / aa;
+        if (d < 1.f) { e.w = 0.5f + 0.5f * d; e.next = (uint8_t)stops[b - 1].slot; }
+      }
+      if (b + 1 < NS && stops[b + 1].h - h < aa) {
+        float d = (stops[b + 1].h - h) / aa;
+        if (d < 1.f) { e.w = 0.5f + 0.5f * d; e.next = (uint8_t)stops[b + 1].slot; }
+      }
+      float u = (h - 0.52f) / 0.20f;  // 0..1 across the fill band
+      u = u < 0.f ? 0.f : u > 1.f ? 1.f : u;
+      e.lift = 0.22f * fastCos(0.5f * u - 0.25f);  // soft highlight, sin(pi u)
+    }
   }
 
   // Heart lattice for the bubblegum theme, in log-polar cell units: x across
@@ -584,7 +626,7 @@ class Renderer {
 
   // hue in cycles (wraps), s and v 0..1, output 0..255
   static void hsv(float hue, float sat, float val, float* c) {
-    hue -= floorf(hue);
+    hue -= floorFast(hue);
     const float hh = hue * 6.f;
     const int   sec = (int)hh;
     const float f = hh - sec;
@@ -602,6 +644,8 @@ class Renderer {
   }
 
   int16_t   sinT_[SINN];
+  struct BubEntry { float w, lift; uint8_t slot, next, pad[2]; };
+  BubEntry* bub_ = nullptr;  // LUTN entries, see buildBubbleCache()
   // Interleaved so each pixel touches one radial and one angular record:
   //   RE_[ri] = {radial phase of layers 0..3, angular envelope (Q12), ring rotation,
   //              heart-table row offset (bubblegum), pad}

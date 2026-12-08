@@ -1,6 +1,7 @@
 // board.cpp - Waveshare ESP32-S3-Touch-LCD-2.1 display driver
 // Pin map and ST7701 init sequence come from Waveshare's demo code for this board.
 #include "board.h"
+#if defined(WISP_BOARD_LCD21)
 
 #include <Arduino.h>
 #include <Wire.h>
@@ -238,6 +239,8 @@ void present() {
   s_back ^= 1;  // the previous front buffer is no longer being read
 }
 
+float transferMs() { return 0.f; }  // RGB panel scans out continuously
+
 void setBacklight(uint8_t percent) {
   if (percent > 100) percent = 100;
   ledcWrite(PIN_BL, (uint32_t)percent * 1023 / 100);
@@ -372,3 +375,5 @@ bool touchRead(int& x, int& y) {
 }
 
 }  // namespace board
+
+#endif  // WISP_BOARD_LCD21
