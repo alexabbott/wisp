@@ -25,6 +25,7 @@
 //   stir.h      touch: rub / swipe to speed the animation up
 //   spin.h      touch: drag around the rim to turn (and twist) the pattern
 //   stretch.h   touch: drag inside the screen to stretch the pattern under the finger
+//   battery.h   touch: hold still for 3 s to show the battery level
 //   board_select.h      which board to build for
 //   board.h             display and touch interface
 //   board.cpp           LCD-2.1 driver (tear-free RGB scan-out)
@@ -46,6 +47,7 @@
 #include "spin.h"
 #include "stretch.h"
 #include "tap.h"
+#include "battery.h"
 
 static kaleido::Renderer R;
 static kaleido::Tap      P;     // touch interaction (tap the centre to switch themes)
@@ -53,7 +55,13 @@ static kaleido::Stir     S;     // touch interaction (rub / swipe to whip it up)
 static kaleido::Spin     W;     // touch interaction (drag around the rim to turn it)
 static kaleido::Stretch  T;     // touch interaction (drag inside to stretch it)
 static kaleido::StretchWarp X;  // resamples the stretched patch
+static kaleido::Hold     H;     // touch interaction (hold still for 3 s to show the battery)
+static kaleido::BatteryBadge B;  // draws the battery level into the patch
+static volatile int      s_battPct = -1;     // last reading (touch task)
+static volatile uint32_t s_battShows = 0;    // completed holds (touch task)
+static_assert(board::PATCH_MAX >= kaleido::BatteryBadge::MAXW, "patch too small for the battery badge");
 static volatile bool     s_touchOk = false;
+static bool              s_battOk = false;
 
 static TaskHandle_t      s_workerTask = nullptr;
 static SemaphoreHandle_t s_workerDone = nullptr;
@@ -61,7 +69,8 @@ static uint16_t* volatile s_target = nullptr;
 static volatile double    s_paletteT = 0;
 static uint16_t* volatile s_patch = nullptr;
 static int16_t* volatile s_patchSpans = nullptr;
-enum : uint32_t { JOB_PALETTE = 1, JOB_RENDER = 2, JOB_STRETCH = 3 };
+static volatile bool     s_badge = false;  // the patch holds the battery badge (else the stretch)
+enum : uint32_t { JOB_PALETTE = 1, JOB_RENDER = 2, JOB_PATCH = 3 };
 static std::atomic<int>  s_nextRow{0};
 
 // Colour themes (0 classic, 1 night, 2 bubblegum). A centre tap switches to the next one with
@@ -114,12 +123,20 @@ static void preparePalettes(double t) {
   }
 }
 
-static void stretchRows() {
+// Fills the unmirrored patch out of the finished quadrant: the battery badge
+// while it shows, otherwise the stretch.
+static void patchRows() {
   const uint16_t* quad = s_target;
   uint16_t* patch = s_patch;
   int16_t* const s_spans = s_patchSpans;
-  const int h = X.height();
   int y;
+  if (s_badge) {
+    const int h = B.height();
+    while ((y = s_nextRow.fetch_add(1, std::memory_order_relaxed)) < h)
+      B.renderRow(quad, patch, board::PATCH_MAX, s_spans + 2 * y, y);
+    return;
+  }
+  const int h = X.height();
   while ((y = s_nextRow.fetch_add(1, std::memory_order_relaxed)) < h) X.renderRow(quad, patch, s_spans + 2 * y, y);
 }
 
@@ -129,7 +146,7 @@ static void workerTask(void*) {
     uint32_t job = 0;
     xTaskNotifyWait(0, 0xFFFFFFFF, &job, portMAX_DELAY);
     if (job == JOB_PALETTE) preparePalettes(s_paletteT);
-    else if (job == JOB_STRETCH) stretchRows();
+    else if (job == JOB_PATCH) patchRows();
     else                    renderRows(s_target);
     xSemaphoreGive(s_workerDone);
   }
@@ -165,7 +182,11 @@ static void renderTask(void*) {
     T.pull(px, py);
     float along, across;
     T.areaFor(px, py, along, across);
-    const bool stretching = board::backPatch() && X.prepare(T.centreX(), T.centreY(), px, py, along, across);
+    // held still for 3 s: show the battery level (it takes the patch while it shows)
+    static uint32_t battSeen = 0;
+    if (s_battShows != battSeen) { battSeen = s_battShows; B.show(s_battPct); }
+    const bool badge = board::backPatch() && B.advance((float)dt);
+    const bool stretching = !badge && board::backPatch() && X.prepare(T.centreX(), T.centreY(), px, py, along, across);
     lastTarget = target;
     s_paletteT = S.paletteTime();
     s_palJobs = (s_wipeRi >= 0 && s_prevMode != s_mode) ? 2 : 1;
@@ -183,14 +204,16 @@ static void renderTask(void*) {
     renderRows(back);
     xSemaphoreTake(s_workerDone, portMAX_DELAY);
 
-    if (stretching) {  // resample the stretched patch out of the finished quadrant
+    if (badge || stretching) {  // resample the patch out of the finished quadrant
+      s_badge = badge;
       s_patch = board::backPatch();
       s_patchSpans = board::backPatchSpans();
       s_nextRow.store(0, std::memory_order_release);
-      xTaskNotify(s_workerTask, JOB_STRETCH, eSetValueWithOverwrite);
-      stretchRows();
+      xTaskNotify(s_workerTask, JOB_PATCH, eSetValueWithOverwrite);
+      patchRows();
       xSemaphoreTake(s_workerDone, portMAX_DELAY);
-      board::setBackPatch(X.x0(), X.y0(), X.width(), X.height());
+      if (badge) board::setBackPatch(B.x0(), B.y0(), B.width(), B.height());
+      else       board::setBackPatch(X.x0(), X.y0(), X.width(), X.height());
     } else {
       board::setBackPatch(0, 0, 0, 0);
     }
@@ -201,7 +224,7 @@ static void renderTask(void*) {
   }
 }
 
-// Polls the touch controller at 100 Hz and feeds the stir, spin and stretch models.
+// Polls the touch controller at 100 Hz and feeds the stir, spin, stretch, tap and hold models.
 static void touchTask(void*) {
   TickType_t last = xTaskGetTickCount();
   uint32_t prevUs = micros();
@@ -215,6 +238,10 @@ static void touchTask(void*) {
     T.touch(dt, down, (float)x, (float)y);
     S.touch(dt, down, (float)x, (float)y, W.grabbing());
     P.touch(dt, down, (float)x, (float)y);
+    if (H.touch(dt, down, (float)x, (float)y)) {  // held still for 3 s
+      s_battPct = s_battOk ? board::batteryPercent() : -1;
+      s_battShows = s_battShows + 1;
+    }
     prevUs = now;
   }
 }
@@ -254,6 +281,7 @@ void setup() {
 
   s_touchOk = board::touchBegin();
   if (!s_touchOk) Serial.println("Touch controller not found (animation still runs)");
+  else s_battOk = board::batteryBegin();
 
   s_workerDone = xSemaphoreCreateBinary();
   xTaskCreatePinnedToCore(workerTask, "kworker", 4096, nullptr, 10, &s_workerTask, 0);

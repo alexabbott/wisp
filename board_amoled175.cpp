@@ -21,6 +21,7 @@
 #include <Arduino.h>
 #include <Wire.h>
 #include <string.h>
+#include "battery.h"
 
 #include "driver/gpio.h"
 #include "driver/spi_master.h"
@@ -614,6 +615,52 @@ bool touchRead(int& x, int& y) {
   if (down && now - lastValidMs > 120) down = false;
   x = lx; y = ly;
   return down;
+}
+
+// ---------------------------------------------------------------- battery (AXP2101 PMIC)
+static constexpr uint8_t AXP_ADDR = 0x34;
+static bool s_axpOk = false;
+
+static bool axpRead(uint8_t reg, uint8_t& v) {
+  Wire.beginTransmission(AXP_ADDR);
+  Wire.write(reg);
+  if (Wire.endTransmission(true) != 0) return false;
+  if (Wire.requestFrom(AXP_ADDR, (uint8_t)1) != 1) return false;
+  v = Wire.read();
+  return true;
+}
+
+static bool axpSetBits(uint8_t reg, uint8_t bits) {
+  uint8_t v;
+  if (!axpRead(reg, v)) return false;
+  if ((v & bits) == bits) return true;
+  Wire.beginTransmission(AXP_ADDR);
+  Wire.write(reg);
+  Wire.write((uint8_t)(v | bits));
+  return Wire.endTransmission(true) == 0;
+}
+
+bool batteryBegin() {
+  uint8_t id = 0;
+  if (!axpRead(0x03, id)) { Serial.println("[board] AXP2101 not found (no battery level)"); return false; }
+  // battery detection, battery voltage ADC and the fuel gauge on (usually already are)
+  axpSetBits(0x68, 0x01);
+  axpSetBits(0x30, 0x01);
+  axpSetBits(0x18, 0x08);
+  s_axpOk = true;
+  Serial.printf("[board] PMIC: chip id 0x%02X, battery %d%%\n", id, batteryPercent());
+  return true;
+}
+
+int batteryPercent() {
+  if (!s_axpOk) return -1;
+  uint8_t st = 0, pct = 0;
+  if (!axpRead(0x00, st) || !(st & 0x08)) return -1;  // no battery
+  if (axpRead(0xA4, pct) && pct <= 100) return pct;   // fuel gauge
+  uint8_t h = 0, l = 0;                               // gauge not ready: estimate from voltage
+  if (!axpRead(0x34, h) || !axpRead(0x35, l)) return -1;
+  const int mv = ((h & 0x1F) << 8) | l;
+  return mv > 2500 ? kaleido::batteryPercentFromVolts(mv * 0.001f) : -1;
 }
 
 }  // namespace board

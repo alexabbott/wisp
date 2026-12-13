@@ -30,6 +30,8 @@ Only one quadrant is rendered and mirrored by the display. Because of that, the 
 
 **Drag to stretch.** Drag a finger across the screen, starting anywhere inside the rim zone, and the pattern under it is pulled along behind the finger. The shapes there stretch out into teardrops and streaks. Nothing happens to a finger that is resting still: the stretch exists only while the finger moves and relaxes when it stops or lifts. Unlike everything else, the stretch is not mirrored. Only the area under the finger changes. A touch that starts near the rim turns the pattern instead. The stretched area is an ellipse that is long along the drag and narrower across it. It grows with drag speed, up to 92 px half-length with stretches of up to 54 px (scaled to the screen size on the AMOLED). On the LCD the frame rate stays at 58.5 fps; on the AMOLED a large, fast stretch drops about one frame in 60–100. Tuning values are at the top of `stretch.h`.
 
+**Hold to see the battery.** Hold a finger still anywhere on the screen for 3 seconds (moving less than 30 px) and the battery charge fades in at the centre in big block digits, such as `87%`, on a dark rounded panel. It stays for 3 seconds and fades out again, while the pattern keeps moving behind it. It shows `--%` if there's no battery. On the AMOLED the level comes from the AXP2101 PMIC's fuel gauge; on the LCD it's estimated from the battery voltage (GPIO4, 3:1 divider). Like the stretch, the badge is drawn into the unmirrored patch, so a stretch isn't drawn during those few seconds. Tuning values are in `battery.h`.
+
 ## Files
 | File | Purpose |
 |---|---|
@@ -40,10 +42,11 @@ Only one quadrant is rendered and mirrored by the display. Because of that, the 
 | `stir.h` | Touch interaction: rubbing/swiping speeds up the animation (portable) |
 | `spin.h` | Touch interaction: dragging around the rim turns and twists the pattern (portable) |
 | `stretch.h`, `stretch.cpp` | Touch interaction: dragging stretches the pattern under the finger. The resampling loop is in IRAM (portable) |
+| `battery.h` | Touch interaction: holding still for 3 s shows the battery level in block digits (hold gesture, fade, badge drawing; portable) |
 | `board_select.h` | Which board to build for, and the per-board screen size, pixel byte order and quadrant layout |
 | `board.h` | Display and touch interface shared by both boards |
-| `board.cpp` | LCD-2.1 driver: TCA9554 IO expander, ST7701 init over 9-bit SPI, RGB panel in bounce-buffer (`no_fb`) mode, CST820 touch |
-| `board_amoled175.cpp` | AMOLED-1.75 driver: CO5300 over QSPI, frame transfer timed to the tearing-effect (TE) signal, CST9217 touch |
+| `board.cpp` | LCD-2.1 driver: TCA9554 IO expander, ST7701 init over 9-bit SPI, RGB panel in bounce-buffer (`no_fb`) mode, CST820 touch, battery voltage ADC |
+| `board_amoled175.cpp` | AMOLED-1.75 driver: CO5300 over QSPI, frame transfer timed to the tearing-effect (TE) signal, CST9217 touch, AXP2101 battery gauge |
 | `tools/preview.cpp`, `tools/make_preview.py` | Host preview: renders the same code on your Mac to an mp4 |
 
 ## How it works

@@ -6,6 +6,7 @@
 #include <Arduino.h>
 #include <Wire.h>
 #include <string.h>
+#include "battery.h"
 
 #include "driver/spi_master.h"
 #include "esp_heap_caps.h"
@@ -372,6 +373,25 @@ bool touchRead(int& x, int& y) {
   x = ((b[2] & 0x0F) << 8) | b[3];
   y = ((b[4] & 0x0F) << 8) | b[5];
   return true;
+}
+
+// ---------------------------------------------------------------- battery (ADC)
+// The battery connector feeds GPIO4 through a 3:1 divider (Waveshare's demo:
+// volts = mV * 3 / 1000 / 0.990476).
+static constexpr int PIN_BAT_ADC = 4;
+
+bool batteryBegin() {
+  pinMode(PIN_BAT_ADC, INPUT);
+  analogSetPinAttenuation(PIN_BAT_ADC, ADC_11db);
+  Serial.printf("[board] battery %d%%\n", batteryPercent());
+  return true;
+}
+
+int batteryPercent() {
+  uint32_t mv = 0;
+  for (int i = 0; i < 16; i++) mv += analogReadMilliVolts(PIN_BAT_ADC);
+  const float v = mv / 16.f * 3.f / 1000.f / 0.990476f;
+  return v > 2.5f ? kaleido::batteryPercentFromVolts(v) : -1;  // below 2.5 V: no battery
 }
 
 }  // namespace board

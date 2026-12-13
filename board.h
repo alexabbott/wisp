@@ -73,4 +73,12 @@ bool touchBegin();
 // pixels (0..W-1). Takes ~0.2 ms (I2C), so call it from a low-priority task.
 bool touchRead(int& x, int& y);
 
+// ---- battery (AXP2101 fuel gauge on the AMOLED, voltage divider on GPIO4 on the LCD) ----
+// Call after touchBegin() (the AMOLED's PMIC shares the touch I2C bus).
+// Returns false if the battery can't be read on this board.
+bool batteryBegin();
+// Charge in percent (0..100), or -1 if there's no battery or it can't be read.
+// Call from the touch task (it uses the same I2C bus as touchRead()).
+int batteryPercent();
+
 }  // namespace board
