@@ -9,7 +9,7 @@
 //         theme = 0 classic (default), 1 night (black, rainbow, glitter),
 //                 2 bubblegum (pink/purple/pastel, heart-shaped pattern, glitter),
 //                 3 reaction-diffusion (touch paints instead of stretching)
-//                 4 starfield in ink (monochrome on white), 5 starfield in colour
+//                 4 starfield
 //                 (full frames; scripted tilt, see fakeTilt)
 //         steps = reaction-diffusion steps per display refresh (default 12;
 //                 the firmware adapts it to the time left in each frame)
@@ -29,6 +29,7 @@
 #include "../reaction.cpp"
 #include "../starfield.h"
 #include "../starfield.cpp"
+#include "../tap.h"
 #include <math.h>
 
 static kaleido::Renderer R;
@@ -37,7 +38,8 @@ static kaleido::Spin     W;
 static kaleido::Stretch  T;
 static kaleido::StretchWarp X;
 static kaleido::Reaction R2;  // reaction-diffusion mode (theme 3)
-static kaleido::Starfield SF; // starfield (themes 4 ink, 5 colour)
+static kaleido::Tap      P;  // off-centre taps: starfield shockwaves
+static kaleido::Starfield SF; // starfield (theme 4)
 
 // Scripted tilt for the starfield (gravity along screen x / y, in g):
 // flat 0-4 s, tilted right 4-9 s, down-left 9-13 s, slowly circling 13-20 s, flat after.
@@ -102,9 +104,8 @@ int main(int argc, char** argv) {
   int   theme   = argc > 5 ? atoi(argv[5]) : 0;  // 0 classic, 1 night, 2 bubblegum, 3 reaction
   int   steps   = argc > 6 ? atoi(argv[6]) : 12;
   if (!R.begin(malloc)) return 1;
-  if (theme == 4 || theme == 5) {  // starfield: full frames, rendered directly (no mirroring)
+  if (theme == 4) {  // starfield: full frames, rendered directly (no mirroring)
     if (!SF.begin(malloc)) return 1;
-    SF.setInk(theme == 4);
     SF.reset(7);
     std::vector<uint16_t> full(480 * 480, 0);
     std::vector<uint8_t> frame(480 * 480 * 3);
@@ -119,8 +120,11 @@ int main(int argc, char** argv) {
         for (int k = 0; k < sub; k++) {
           down = fakeFinger(t0 + (f + (k + 1.0) / sub) / fps, fx, fy);
           S.touch((float)(1.0 / fps / sub), down, fx, fy, false);
+          P.touch((float)(1.0 / fps / sub), down, fx, fy);
         }
         S.advance(1.0 / fps);
+        float tx, ty;
+        if (P.takeOther(tx, ty)) SF.burst(tx, ty);
       }
       float gx, gy;
       fakeTilt(tt, gx, gy);

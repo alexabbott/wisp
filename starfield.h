@@ -8,6 +8,10 @@
 //   * Touch: the finger is a gentle gravity well. Stars bend towards it and
 //     swirl around it; rubbing (touch energy) speeds the flight up a little,
 //     with longer streaks.
+//   * Tap (burst()): a supernova at the tap (a white flash bursting into
+//     sparks), a shockwave ring racing out from it that flings the stars
+//     outwards and lights them up as it passes, and a flash of colour over
+//     the whole background that fades away.
 //   * Tilt support is built in (prepare()'s gx, gy) but off: tiltAccel = 0.
 //
 // Unlike the other modes this one is not mirrored: it renders the whole screen,
@@ -26,7 +30,6 @@
 //     clears it. The rest of the line is plain black.
 //   * Chunks are shared by both cores (renderChunk() is thread safe per worker).
 //   * prepare() can be split over both cores too (moveStars / buildSegments).
-//   * Ink (setInk): the same stars drawn as grey ink on white (inverted).
 //   * pixelBudget: when a frame would draw too many glow pixels (long streaks
 //     while rubbing), the streaks get thinner, then shorter, to hold 60 fps.
 #pragma once
@@ -57,6 +60,9 @@ class Starfield {
   static constexpr int MAXSTARS = 600;
   static constexpr int LEVELS = 16;              // colour ramp steps (halo .. core)
   static constexpr int LISTCAP = 6144;           // segment-in-chunk entries
+  static constexpr int MAXSHOCKS = 4;            // shockwaves (and supernovas) at once
+  static constexpr int NSPARK = 48;              // supernova sparks (shared)
+  static constexpr int SPECIAL = MAXSTARS - MAXSHOCKS - NSPARK;  // their segments (stars are capped below)
 
   // ---- tuning ----
   int   count       = 420;      // stars
@@ -84,18 +90,29 @@ class Starfield {
   float saturation  = 0.80f;
   float whiteCore   = 0.85f;    // how white the brightest part gets
   float pixelBudget = WISP_PX(WISP_PX(60000.f));  // glow pixels per frame; streaks shorten beyond it
-  // Ink: the monochrome look. Grey stars drawn dark on a white background (the
-  // same glow, inverted: halos are light grey, cores near black). Switch it
-  // between frames only (setInk), as the line renderer reads it.
-  float inkStrength = 0.9f;     // how dark the ink gets (1 = the colour mode's brightness)
-  void setInk(bool on) { ink_ = on; }
-  bool ink() const { return ink_; }
+  // shockwave (tap)
+  float shockSpeed   = WISP_PX(560.f);   // ring speed (px/s)
+  float shockSeconds = 0.9f;             // ring lifetime
+  float shockWidth   = WISP_PX(40.f);    // ring half width (px)
+  float shockPush    = WISP_PX(4500.f);  // outward push at the ring's peak (px/s^2)
+  float shockFlash   = 1.8f;             // brightness boost as the ring passes
+  // supernova at the tap
+  float novaGlow     = WISP_PX(28.f);    // flash radius (px)
+  float novaSeconds  = 0.7f;             // flash, then the glow fades
+  int   sparksPerTap = 24;
+  float sparkSpeed   = WISP_PX(420.f);   // px/s (random 30..100%)
+  float sparkLife    = 1.3f;             // seconds (random 60..100%)
+  // background flash
+  float bgFlash      = 0.40f;            // peak background brightness (0..1)
+  float bgSeconds    = 1.1f;             // fade time
 
   // alloc: returns memory (no alignment needs beyond 4 bytes) or nullptr.
   bool begin(void* (*alloc)(size_t)) {
     stars_ = (Star*)alloc(sizeof(Star) * MAXSTARS);
     segs_ = (Seg*)alloc(sizeof(Seg) * MAXSTARS);
     list_ = (uint16_t*)alloc(sizeof(uint16_t) * LISTCAP);
+    spark_ = (Spark*)alloc(sizeof(Spark) * NSPARK);
+    if (!spark_) return false;
     for (int w = 0; w < 2; w++) {
       acc_[w] = (uint32_t*)alloc(sizeof(uint32_t) * 2 * W);
       if (!acc_[w]) return false;
@@ -117,6 +134,29 @@ class Starfield {
     return true;
   }
 
+  // A tap at (x, y) (screen px): supernova, shockwave and background flash.
+  void burst(float x, float y, float strength = 1.f) {
+    int slot = 0;
+    for (int k = 0; k < MAXSHOCKS; k++) {  // a free slot, else the oldest
+      if (shocks_[k].a <= 0.f && !novas_[k].on) { slot = k; break; }
+      if (shocks_[k].age > shocks_[slot].age) slot = k;
+    }
+    const float hue = srnd();
+    shocks_[slot] = Shock{x, y, 0.f, strength, 0.f, strength};
+    novas_[slot] = Nova{x, y, 0.f, hue, true};
+    for (int j = 0; j < sparksPerTap; j++) {
+      Spark& p = spark_[nextSpark_];
+      nextSpark_ = (nextSpark_ + 1) % NSPARK;
+      const float a = srnd() * 6.2831853f;
+      const float v = sparkSpeed * (0.3f + 0.7f * srnd());
+      const float h = srnd() < 0.25f ? hue + 0.5f : hue + (srnd() - 0.5f) * 0.16f;
+      p = Spark{x, y, cosf(a) * v, sinf(a) * v, 0.f, sparkLife * (0.6f + 0.4f * srnd()), h,
+                glowBase * (1.3f + 0.7f * srnd())};
+    }
+    bgHue_ = hue;
+    bgAge_ = 0.f;
+  }
+
   // Fills the field (call when switching to this mode); the stars launch with a boost.
   void reset(uint32_t seed) {
     for (int k = 0; k < LEVELS; k++) {  // colour ramp: halo in the star's colour, brightening into a white core
@@ -134,6 +174,12 @@ class Starfield {
     for (int i = 0; i < count; i++) spawn(stars_[i], zNear + (1.f - zNear) * rnd(stars_[i]));
     launch_ = 1.f;
     drift_x_ = drift_y_ = 0.f;
+    for (auto& h : shocks_) h.a = 0.f;
+    for (auto& n : novas_) n.on = false;
+    for (int j = 0; j < NSPARK; j++) spark_[j].life = 0.f;
+    bgAge_ = 1e9f;
+    bg_[0] = bg_[1] = 0;
+    srng_ = (seed * 747796405u + 2891336453u) | 1;
   }
 
   // Moves the stars and builds this frame's segments.
@@ -165,6 +211,30 @@ class Starfield {
     const float damp = expf(-drag * dt);
     const float streak = streakFrames * (1.f + streakBoost * (energy > l ? energy : l));
     f_ = Frame{dt, time * hueSpeed, ax, ay, damp, streak, fx, fy, down};
+    // shockwaves: ring radius and strength this frame
+    shockBoost_ = 0.f;
+    for (auto& h : shocks_) {
+      if (h.a <= 0.f) continue;
+      h.age += dt;
+      const float k = 1.f - h.age / shockSeconds;
+      if (k <= 0.f) { h.a = 0.f; continue; }
+      h.r = shockSpeed * h.age * (1.3f - 0.3f * h.age / shockSeconds);  // eases off a little
+      h.a = h.amp * k * k;
+      if (h.a > shockBoost_) shockBoost_ = h.a;
+    }
+    // background flash: quick rise, slow fade (accumulator units, see renderChunk)
+    bgAge_ += dt;
+    bg_[0] = bg_[1] = 0;
+    if (bgAge_ < bgSeconds) {
+      const float t = bgAge_ / bgSeconds;
+      const float rise = bgAge_ < 0.05f ? bgAge_ / 0.05f : 1.f;
+      const float lvl = bgFlash * rise * (1.f - t) * (1.f - t);
+      float c[3];
+      hsv(bgHue_, 0.85f, 1.f, c);
+      const uint32_t r = (uint32_t)(c[0] * lvl * 496.f), g = (uint32_t)(c[1] * lvl * 1008.f), b = (uint32_t)(c[2] * lvl * 496.f);
+      bg_[0] = r | (g << 16);
+      bg_[1] = b;
+    }
   }
   // Moves half the stars (worker 0 or 1) and parks their segments' inputs.
   void moveStars(int worker) {
@@ -173,7 +243,7 @@ class Starfield {
     const bool down = f_.down;
     const float R = W * 0.5f, F = R;
     const float invF = 1.f / F;
-    const int n = count > MAXSTARS ? MAXSTARS : count;
+    const int n = count > SPECIAL ? SPECIAL : count;
     float sumL = 0.f, sumD = 0.f;
     for (int i = worker ? n / 2 : 0, ie = worker ? n : n / 2; i < ie; i++) {
       Star& s = stars_[i];
@@ -186,10 +256,27 @@ class Starfield {
         awx += (wellPull * dx - wellSwirl * dy) * k;
         awy += (wellPull * dy + wellSwirl * dx) * k;
       }
+      float glow = 0.f;  // shockwave rings passing this star
+      if (shockBoost_ > 0.f) {
+        for (const Shock& h : shocks_) {
+          if (h.a <= 0.f) continue;
+          const float dx = s.sx - h.x, dy = s.sy - h.y, d2 = dx * dx + dy * dy;
+          const float lo = h.r - shockWidth, hi = h.r + shockWidth;
+          if (d2 >= hi * hi || (lo > 0.f && d2 <= lo * lo)) continue;
+          const float d = sqrtf(d2) + 0.5f;
+          const float u = (d - h.r) / shockWidth;
+          const float pk = (1.f - u * u) * h.a;
+          const float k = shockPush * pk * s.z * invF / d;
+          awx += dx * k;
+          awy += dy * k;
+          glow += pk;
+        }
+        if (glow > 1.5f) glow = 1.5f;
+      }
       s.vx = s.vx * damp + awx * dt;
       s.vy = s.vy * damp + awy * dt;
       {  // speed limit (on screen), so slingshots don't turn into long random lines
-        const float vmax = maxSpeed * s.z * invF;
+        const float vmax = maxSpeed * (1.f + 3.f * shockBoost_) * s.z * invF;
         const float v2 = s.vx * s.vx + s.vy * s.vy;
         if (v2 > vmax * vmax) {
           const float k = vmax / sqrtf(v2);
@@ -238,6 +325,7 @@ class Starfield {
       float r = glowBase + glowNear * iz;
       if (r > glowMax) r = glowMax;
       r *= 0.85f + 0.3f * pulse;
+      if (glow > 0.f) { b *= 1.f + shockFlash * glow; r *= 1.f + 0.5f * glow; }
       // park the segment's inputs (built below, once the streak scale is known)
       g.hx = s.sx; g.hy = s.sy; g.dx = tx; g.dy = ty; g.reach = r; g.s = b; g.slope = hueT + s.hue;
       if (b >= 0.02f) {  // pixel cost estimate: (length + 2 reach) * 2 reach
@@ -264,11 +352,12 @@ class Starfield {
     }
     scale_ = kl;
     kr_ = kr;
+    updateBursts();
   }
   // Builds half the segments (worker 0 or 1).
   void buildSegments(int worker) {
     const float kl = scale_, kr = kr_;
-    const int n = count > MAXSTARS ? MAXSTARS : count;
+    const int n = count > SPECIAL ? SPECIAL : count;
     for (int i = worker ? n / 2 : 0, ie = worker ? n : n / 2; i < ie; i++) {
       Seg& g = segs_[i];
       setSegment(g, g.hx, g.hy, g.dx * kl, g.dy * kl, g.reach * kr, g.s, g.slope);
@@ -276,10 +365,11 @@ class Starfield {
   }
   // After both buildSegments: sorts the segments into chunks (counting sort).
   void sortSegments() {
-    const int n = count > MAXSTARS ? MAXSTARS : count;
+    const int n = count > SPECIAL ? SPECIAL : count;
     int cnt[CHUNKS + 1];
     for (int c = 0; c <= CHUNKS; c++) cnt[c] = 0;
-    for (int i = 0; i < n; i++) {
+    for (int i = 0; i < MAXSTARS; i++) {
+      if (i == n) i = SPECIAL;  // the stars, then the supernovas and sparks
       const Seg& g = segs_[i];
       if (g.c0 > g.c1) continue;
       for (int c = g.c0; c <= g.c1; c++) cnt[c + 1]++;
@@ -289,7 +379,8 @@ class Starfield {
       for (int c = 0; c <= CHUNKS; c++) if (cnt[c] > LISTCAP) cnt[c] = LISTCAP;
     }
     for (int c = 0; c <= CHUNKS; c++) start_[c] = (uint16_t)cnt[c];
-    for (int i = 0; i < n; i++) {
+    for (int i = 0; i < MAXSTARS; i++) {
+      if (i == n) i = SPECIAL;
       const Seg& g = segs_[i];
       if (g.c0 > g.c1) continue;
       for (int c = g.c0; c <= g.c1; c++) {
@@ -406,6 +497,59 @@ class Starfield {
     s.age = 0;
   }
 
+  struct Shock { float x, y, age, amp, r, a; };  // a: current strength (0: free)
+  struct Nova { float x, y, age, hue; bool on; };
+  struct Spark { float x, y, vx, vy, age, life, hue, r; };  // life <= 0: unused
+
+  float srnd() {  // 0..1, for the bursts
+    uint32_t r = srng_;
+    r ^= r << 13; r ^= r >> 17; r ^= r << 5;
+    srng_ = r;
+    return (r >> 8) * (1.f / 16777216.f);
+  }
+  // The supernovas and sparks (one core, after the stars moved).
+  void updateBursts() {
+    const float dt = f_.dt;
+    for (int k = 0; k < MAXSHOCKS; k++) {
+      Nova& n = novas_[k];
+      Seg& g = segs_[SPECIAL + k];
+      g.c0 = 1; g.c1 = 0;
+      if (!n.on) continue;
+      n.age += dt;
+      const float t = n.age, t0 = 0.06f;
+      float r, b;
+      if (t < t0) {  // the flash grows
+        const float u = t / t0;
+        r = glowBase * 3.f + (novaGlow - glowBase * 3.f) * u;
+        b = 1.6f + 1.6f * u;
+      } else {       // and fades, shrinking
+        const float u = (t - t0) / (novaSeconds - t0);
+        if (u >= 1.f) { n.on = false; continue; }
+        r = novaGlow * (1.f - 0.8f * u);
+        b = 3.2f * (1.f - u) * (1.f - u);
+      }
+      setSegment(g, n.x, n.y, 0.f, 0.f, r, b, n.hue);
+    }
+    const float damp = expf(-1.4f * dt);
+    for (int j = 0; j < NSPARK; j++) {
+      Spark& p = spark_[j];
+      Seg& g = segs_[SPECIAL + MAXSHOCKS + j];
+      g.c0 = 1; g.c1 = 0;
+      if (p.life <= 0.f) continue;
+      p.age += dt;
+      if (p.age >= p.life) { p.life = 0.f; continue; }
+      p.vx *= damp; p.vy *= damp;
+      p.x += p.vx * dt; p.y += p.vy * dt;
+      const float k = 1.f - p.age / p.life;
+      // streak back along the motion (never past where it started)
+      float tx = -p.vx * 0.14f, ty = -p.vy * 0.14f;
+      const float sp = sqrtf(p.vx * p.vx + p.vy * p.vy) + 1e-3f;
+      const float most = sp * p.age, len = sp * 0.14f;
+      if (len > most) { tx *= most / len; ty *= most / len; }
+      setSegment(g, p.x, p.y, tx, ty, p.r, 2.2f * k * sqrtf(k), p.hue);
+    }
+  }
+
   void setSegment(Seg& g, float hx, float hy, float dx, float dy, float r, float b, float hue) {
     g.c0 = 1; g.c1 = 0;
     if (b < 0.02f) return;
@@ -432,8 +576,7 @@ class Starfield {
     g.c1 = g.y1 / LINES;
     // colour ramp (fixed point): level k = b * (colour * rampC_[k] + white * rampW_[k])
     float c[3];
-    if (ink_) { c[0] = c[1] = c[2] = 1.f; b *= inkStrength; }
-    else hsv(hue, saturation, 1.f, c);
+    hsv(hue, saturation, 1.f, c);
     const int32_t cr = (int32_t)(c[0] * b * 496.f), cg = (int32_t)(c[1] * b * 1008.f), cb = (int32_t)(c[2] * b * 496.f);
     const int32_t wr = (int32_t)(b * 496.f), wg = (int32_t)(b * 1008.f);
     for (int k = 0; k < LEVELS; k++) {
@@ -483,7 +626,14 @@ class Starfield {
   struct Frame { float dt, hueT, ax, ay, damp, streak, fx, fy; bool down; } f_ = {};
   float drift_x_ = 0.f, drift_y_ = 0.f;
   float vz_ = 0.f;
-  bool ink_ = false;
+  Shock shocks_[MAXSHOCKS] = {};
+  Nova novas_[MAXSHOCKS] = {};
+  Spark* spark_ = nullptr;   // NSPARK (from begin()'s alloc)
+  int nextSpark_ = 0;
+  uint32_t srng_ = 1;
+  float bgAge_ = 1e9f, bgHue_ = 0.f;
+  uint32_t bg_[2] = {};      // background colour in accumulator units (red | green << 16, blue)
+  float shockBoost_ = 0.f;   // strongest shockwave this frame
 };
 
 }  // namespace kaleido

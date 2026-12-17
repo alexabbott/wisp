@@ -83,17 +83,15 @@ enum : uint32_t { JOB_PALETTE = 1, JOB_RENDER = 2, JOB_PATCH = 3, JOB_SIM = 4, J
 static std::atomic<int>  s_nextRow{0};
 
 // Modes: the kaleidoscope's colour themes (0 classic, 1 night, 2 bubblegum),
-// then reaction-diffusion (3), then the starfield in ink (4, monochrome on
-// white) and in colour (5). A centre tap switches
+// then reaction-diffusion (3), then the starfield (4). A centre tap switches
 // to the next one with a ring wipe: the new mode grows out from the centre
-// over the old one. (The starfields wipe in and out as white / black, then stream.)
+// over the old one. (The starfield wipes in and out as black, then streams.)
 static constexpr int   kReaction    = kaleido::Renderer::NTHEMES;
-static constexpr int   kInk         = kReaction + 1;  // the starfield in ink
-static constexpr int   kStarfield   = kReaction + 2;
+static constexpr int   kStarfield   = kReaction + 1;
 static constexpr int   kModes       = kStarfield + 1;
 static constexpr float kWipeSeconds = 0.6f;
 static volatile int    s_mode = 0, s_prevMode = 0;
-static const char* const kThemeNames[] = {"classic", "night", "bubblegum", "reaction", "ink", "starfield"};
+static const char* const kThemeNames[] = {"classic", "night", "bubblegum", "reaction", "starfield"};
 static_assert(sizeof(kThemeNames) / sizeof(kThemeNames[0]) == kModes, "one name per mode");
 static_assert(kaleido::Reaction::LUTN == kaleido::LUTN, "palette slices assume equal LUT sizes");
 static volatile int    s_wipeRi = -1;  // wipe radius (1/RSUB px), -1 = no wipe
@@ -127,7 +125,7 @@ static volatile uint32_t s_prepUsAccum = 0;
 static inline void renderRange(int mode, uint16_t* buf, int y, int xa, int xb) {
   if (xa >= xb) return;
   if (mode == kReaction)       RD.renderRowRange(buf, y, xa, xb);
-  else if (mode >= kInk)       memset(buf + quadRow(y) + xa, mode == kInk ? 0xFF : 0, (xb - xa) * sizeof(uint16_t));  // streams later
+  else if (mode == kStarfield) memset(buf + quadRow(y) + xa, 0, (xb - xa) * sizeof(uint16_t));  // streams later
   else                         R.renderRowRange(buf, y, xa, xb, mode);
 }
 
@@ -237,8 +235,7 @@ static void renderTask(void*) {
   double starTime = 0;
   for (;;) {
     // the wipe into the starfield is done: stream from now on
-    if (s_mode >= kInk && s_wipeRi < 0 && !s_streaming) {
-      SF.setInk(s_mode == kInk);
+    if (s_mode == kStarfield && s_wipeRi < 0 && !s_streaming) {
       SF.reset(micros());
       streamFrame = 0;
       s_streaming = board::streamStart();
@@ -286,9 +283,13 @@ static void renderTask(void*) {
     static uint32_t battSeen = 0;  // held still for 3 s: show the battery level
     if (s_battShows != battSeen) { battSeen = s_battShows; B.show(s_battPct); }
 
+    float tapX, tapY;
+    const bool otherTap = P.takeOther(tapX, tapY);  // a tap away from the centre (only the starfield uses it)
+
     if (s_streaming) {  // ---- starfield: prepare, then render the chunks into the display's ring
       const uint32_t f = s_finger;
       starTime += dt;
+      if (otherTap) SF.burst(tapX, tapY);
       // prepare: the stars and their segments split over both cores
       SF.prepareBegin((float)dt, (float)starTime, s_tiltX, s_tiltY, (f >> 31) != 0,
                       (float)(f & 0xFFFF), (float)((f >> 16) & 0x7FFF), S.energy());
@@ -472,9 +473,12 @@ void setup() {
 
   s_workerDone = xSemaphoreCreateBinary();
   xTaskCreatePinnedToCore(workerTask, "kworker", 4096, nullptr, 10, &s_workerTask, 0);
+  if (s_touchOk && xTaskCreatePinnedToCore(touchTask, "ktouch", 4096, nullptr, 5, nullptr, 0) != pdPASS)
+    Serial.println("touch task: not enough internal memory");
+  Serial.printf("free internal before the render task: %u\n", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+  // Last: the render task outranks setup() on this core and can keep it from
+  // getting back here for a long time, so everything else must exist already.
   xTaskCreatePinnedToCore(renderTask, "krender", 6144, nullptr, 10, nullptr, 1);
-  if (s_touchOk) xTaskCreatePinnedToCore(touchTask, "ktouch", 4096, nullptr, 5, nullptr, 0);
-  Serial.printf("running; free internal: %u\n", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
 }
 
 static void printStats() {
