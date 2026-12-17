@@ -98,27 +98,24 @@ class BatteryBadge {
   int width() const { return w_; }
   int height() const { return h_; }
 
+  // Draws the badge over full screen line `sy` in place (the starfield, which
+  // renders whole lines instead of a mirrored quadrant). Thread safe per line.
+  void overlayLine(uint16_t* line, int sy) const {
+    const int row = sy - y0_;
+    if (row < 0 || row >= h_) return;
+    int a, b;
+    const uint32_t bit = rowSpan(row, a, b);
+    for (int i = a; i < b; i++) line[x0_ + i] = shade(line[x0_ + i], cols_[i] & bit);
+  }
+
   // Fills patch row `row` (stride `stride` px) and its shown span [span[0], span[1]).
   void renderRow(const uint16_t* quad, uint16_t* patch, int stride, int16_t* span, int row) const {
     span[0] = span[1] = 0;
-    // rounded corners
-    int inset = 0;
-    const int d = row < rad_ ? rad_ - 1 - row : (row >= h_ - rad_ ? row - (h_ - rad_) : -1);
-    if (d >= 0) {
-      const float e = d + 0.5f, r = (float)rad_;
-      inset = (int)(r - sqrtf(r * r - e * e) + 0.5f);
-    }
-    const int a = inset, b = w_ - inset;
+    int a, b;
+    const uint32_t bit = rowSpan(row, a, b);
     if (a >= b) return;
     span[0] = (int16_t)a;
     span[1] = (int16_t)b;
-    // which row of the digits' 5x7 blocks (0 = none, between blocks)
-    uint32_t bit = 0;
-    const int ty = row - ty_;
-    if (ty >= 0 && ty < 7 * cell_) {
-      const int gy = ty / cell_;
-      if (ty - gy * cell_ < cell_ - gap_) bit = 1u << gy;
-    }
     // screen row -> mirrored quadrant row
     const int sy = y0_ + row;
     const int qy = sy >= QW ? sy - QW : QW - 1 - sy;
@@ -128,21 +125,44 @@ class BatteryBadge {
 #else
     const int len = QW - 1;
 #endif
-    const uint32_t kd = kd_, ka = A_;
     uint16_t* out = patch + row * stride;
     for (int i = a; i < b; i++) {
       const int sx = x0_ + i;
       int qx = sx >= QW ? sx - QW : QW - 1 - sx;
       if (qx > len) qx = len;
-      const uint32_t c = pixelToRgb(src[qx]);
-      uint32_t g = (c | (c << 16)) & MASK;
-      g = ((g * kd) >> 5) & MASK;                            // dark panel
-      if (cols_[i] & bit) g += (((WHITE - g) * ka) >> 5) & MASK;  // white block
-      out[i] = rgbToPixel((g | (g >> 16)) & 0xFFFF);
+      out[i] = shade(src[qx], cols_[i] & bit);
     }
   }
 
  private:
+  // Badge row `row`: the columns inside the rounded panel [a, b), and which
+  // block row of the digits it crosses (bit, 0 = none).
+  uint32_t rowSpan(int row, int& a, int& b) const {
+    int inset = 0;
+    const int d = row < rad_ ? rad_ - 1 - row : (row >= h_ - rad_ ? row - (h_ - rad_) : -1);
+    if (d >= 0) {
+      const float e = d + 0.5f, r = (float)rad_;
+      inset = (int)(r - sqrtf(r * r - e * e) + 0.5f);
+    }
+    a = inset; b = w_ - inset;
+    // which row of the digits' 5x7 blocks (0 = none, between blocks)
+    uint32_t bit = 0;
+    const int ty = row - ty_;
+    if (ty >= 0 && ty < 7 * cell_) {
+      const int gy = ty / cell_;
+      if (ty - gy * cell_ < cell_ - gap_) bit = 1u << gy;
+    }
+    return bit;
+  }
+  // One pixel (board order): darkened by the panel, mixed towards white on a block.
+  uint16_t shade(uint16_t px, bool block) const {
+    const uint32_t c = pixelToRgb(px);
+    uint32_t g = (c | (c << 16)) & MASK;
+    g = ((g * kd_) >> 5) & MASK;                              // dark panel
+    if (block) g += (((WHITE - g) * A_) >> 5) & MASK;         // white block
+    return rgbToPixel((g | (g >> 16)) & 0xFFFF);
+  }
+
   static constexpr int QW = WISP_QW;
   static constexpr uint32_t MASK = 0x07E0F81Fu;  // RGB565 spread as 0g0rb: room to multiply by 32
   static constexpr uint32_t WHITE = MASK;

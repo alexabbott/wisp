@@ -77,6 +77,7 @@ static uint16_t* volatile s_target = nullptr;
 static volatile double    s_paletteT = 0;
 static uint16_t* volatile s_patch = nullptr;
 static int16_t* volatile s_patchSpans = nullptr;
+static volatile bool     s_sfBadge = false;  // starfield: draw the battery badge over the chunks
 static volatile bool     s_badge = false;  // the patch holds the battery badge (else the stretch)
 enum : uint32_t { JOB_PALETTE = 1, JOB_RENDER = 2, JOB_PATCH = 3, JOB_SIM = 4, JOB_STREAM = 5, JOB_SF_MOVE = 6, JOB_SF_SEGS = 7 };
 static std::atomic<int>  s_nextRow{0};
@@ -180,6 +181,10 @@ static void streamChunks(int worker) {
     if (!buf) continue;
     const uint32_t t = micros();
     SF.renderChunk(buf, n, worker);
+    if (s_sfBadge) {  // the battery badge, drawn over the lines it covers
+      const int y0 = n * board::STREAM_LINES;
+      for (int i = 0; i < board::STREAM_LINES && y0 + i < WISP_SCREEN; i++) B.overlayLine(buf + i * WISP_SCREEN, y0 + i);
+    }
     busy += micros() - t;
     board::streamRelease(base + n);
   }
@@ -261,6 +266,7 @@ static void renderTask(void*) {
         SF.useAccumulators(nullptr);
         board::streamStop();
         s_streaming = false;
+        s_sfBadge = false;
       }
       s_prevMode = s_mode;
       s_mode = (s_mode + 1) % kModes;
@@ -273,6 +279,9 @@ static void renderTask(void*) {
       s_wipeRi = wp >= 1.f ? -1 : (int)(wp * (kaleido::NR + 16 * kaleido::RSUB));
     }
     lastTarget = target;
+
+    static uint32_t battSeen = 0;  // held still for 3 s: show the battery level
+    if (s_battShows != battSeen) { battSeen = s_battShows; B.show(s_battPct); }
 
     if (s_streaming) {  // ---- starfield: prepare, then render the chunks into the display's ring
       const uint32_t f = s_finger;
@@ -290,6 +299,7 @@ static void renderTask(void*) {
       SF.sortSegments();
       s_prepUsAccum = s_prepUsAccum + (micros() - t0);
       s_streamBase = streamFrame * board::STREAM_CHUNKS;
+      s_sfBadge = B.advance((float)dt);  // drawn over the streamed lines it covers
       s_nextRow.store(0, std::memory_order_release);
       xTaskNotify(s_workerTask, JOB_STREAM, eSetValueWithOverwrite);
       streamChunks(0);
@@ -305,8 +315,6 @@ static void renderTask(void*) {
     float along, across;
     T.areaFor(px, py, along, across);
     // held still for 3 s: show the battery level (it takes the patch while it shows)
-    static uint32_t battSeen = 0;
-    if (s_battShows != battSeen) { battSeen = s_battShows; B.show(s_battPct); }
     const bool badge = board::backPatch() && B.advance((float)dt);
     const bool rdNow = s_mode == kReaction;  // simulate (the old mode keeps its last state while wiping)
     const bool stretching = s_mode < kReaction && !badge && board::backPatch() && X.prepare(T.centreX(), T.centreY(), px, py, along, across);
