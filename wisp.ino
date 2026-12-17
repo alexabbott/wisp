@@ -83,15 +83,17 @@ enum : uint32_t { JOB_PALETTE = 1, JOB_RENDER = 2, JOB_PATCH = 3, JOB_SIM = 4, J
 static std::atomic<int>  s_nextRow{0};
 
 // Modes: the kaleidoscope's colour themes (0 classic, 1 night, 2 bubblegum),
-// then reaction-diffusion (3), then the starfield (4). A centre tap switches
+// then reaction-diffusion (3), then the starfield in ink (4, monochrome on
+// white) and in colour (5). A centre tap switches
 // to the next one with a ring wipe: the new mode grows out from the centre
-// over the old one. (The starfield wipes in and out as black, then streams.)
+// over the old one. (The starfields wipe in and out as white / black, then stream.)
 static constexpr int   kReaction    = kaleido::Renderer::NTHEMES;
-static constexpr int   kStarfield   = kReaction + 1;
+static constexpr int   kInk         = kReaction + 1;  // the starfield in ink
+static constexpr int   kStarfield   = kReaction + 2;
 static constexpr int   kModes       = kStarfield + 1;
 static constexpr float kWipeSeconds = 0.6f;
 static volatile int    s_mode = 0, s_prevMode = 0;
-static const char* const kThemeNames[] = {"classic", "night", "bubblegum", "reaction", "starfield"};
+static const char* const kThemeNames[] = {"classic", "night", "bubblegum", "reaction", "ink", "starfield"};
 static_assert(sizeof(kThemeNames) / sizeof(kThemeNames[0]) == kModes, "one name per mode");
 static_assert(kaleido::Reaction::LUTN == kaleido::LUTN, "palette slices assume equal LUT sizes");
 static volatile int    s_wipeRi = -1;  // wipe radius (1/RSUB px), -1 = no wipe
@@ -125,7 +127,7 @@ static volatile uint32_t s_prepUsAccum = 0;
 static inline void renderRange(int mode, uint16_t* buf, int y, int xa, int xb) {
   if (xa >= xb) return;
   if (mode == kReaction)       RD.renderRowRange(buf, y, xa, xb);
-  else if (mode == kStarfield) memset(buf + quadRow(y) + xa, 0, (xb - xa) * sizeof(uint16_t));  // streams later
+  else if (mode >= kInk)       memset(buf + quadRow(y) + xa, mode == kInk ? 0xFF : 0, (xb - xa) * sizeof(uint16_t));  // streams later
   else                         R.renderRowRange(buf, y, xa, xb, mode);
 }
 
@@ -235,7 +237,8 @@ static void renderTask(void*) {
   double starTime = 0;
   for (;;) {
     // the wipe into the starfield is done: stream from now on
-    if (s_mode == kStarfield && s_wipeRi < 0 && !s_streaming) {
+    if (s_mode >= kInk && s_wipeRi < 0 && !s_streaming) {
+      SF.setInk(s_mode == kInk);
       SF.reset(micros());
       streamFrame = 0;
       s_streaming = board::streamStart();

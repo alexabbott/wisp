@@ -26,6 +26,7 @@
 //     clears it. The rest of the line is plain black.
 //   * Chunks are shared by both cores (renderChunk() is thread safe per worker).
 //   * prepare() can be split over both cores too (moveStars / buildSegments).
+//   * Ink (setInk): the same stars drawn as grey ink on white (inverted).
 //   * pixelBudget: when a frame would draw too many glow pixels (long streaks
 //     while rubbing), the streaks get thinner, then shorter, to hold 60 fps.
 #pragma once
@@ -83,6 +84,12 @@ class Starfield {
   float saturation  = 0.80f;
   float whiteCore   = 0.85f;    // how white the brightest part gets
   float pixelBudget = WISP_PX(WISP_PX(60000.f));  // glow pixels per frame; streaks shorten beyond it
+  // Ink: the monochrome look. Grey stars drawn dark on a white background (the
+  // same glow, inverted: halos are light grey, cores near black). Switch it
+  // between frames only (setInk), as the line renderer reads it.
+  float inkStrength = 0.9f;     // how dark the ink gets (1 = the colour mode's brightness)
+  void setInk(bool on) { ink_ = on; }
+  bool ink() const { return ink_; }
 
   // alloc: returns memory (no alignment needs beyond 4 bytes) or nullptr.
   bool begin(void* (*alloc)(size_t)) {
@@ -425,7 +432,8 @@ class Starfield {
     g.c1 = g.y1 / LINES;
     // colour ramp (fixed point): level k = b * (colour * rampC_[k] + white * rampW_[k])
     float c[3];
-    hsv(hue, saturation, 1.f, c);
+    if (ink_) { c[0] = c[1] = c[2] = 1.f; b *= inkStrength; }
+    else hsv(hue, saturation, 1.f, c);
     const int32_t cr = (int32_t)(c[0] * b * 496.f), cg = (int32_t)(c[1] * b * 1008.f), cb = (int32_t)(c[2] * b * 496.f);
     const int32_t wr = (int32_t)(b * 496.f), wg = (int32_t)(b * 1008.f);
     for (int k = 0; k < LEVELS; k++) {
@@ -475,6 +483,7 @@ class Starfield {
   struct Frame { float dt, hueT, ax, ay, damp, streak, fx, fy; bool down; } f_ = {};
   float drift_x_ = 0.f, drift_y_ = 0.f;
   float vz_ = 0.f;
+  bool ink_ = false;
 };
 
 }  // namespace kaleido

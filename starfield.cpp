@@ -22,6 +22,8 @@ STARFIELD_HOT void Starfield::renderChunk(uint16_t* dst, int chunk, int worker) 
   const int nseg = start_[chunk + 1] - start_[chunk];
   const int ya = chunk * LINES;
   const int yb = ya + LINES < W ? ya + LINES : W;
+  const bool ink = ink_;
+  const int bg = ink ? 0xFF : 0;  // background fill byte
   for (int y = ya; y < yb; y++, dst += W) {
     uint64_t mask = 0;  // 8 pixel blocks of this line that were drawn into
     const float py = y + 0.5f;
@@ -132,10 +134,11 @@ STARFIELD_HOT void Starfield::renderChunk(uint16_t* dst, int chunk, int worker) 
         else           cap(x + i1, xe, a, B, &lut_[0][0]);
       }
     }
-    // to pixels: the drawn blocks (saturated, accumulator cleared), the rest black;
+    // to pixels: the drawn blocks (saturated, accumulator cleared), the rest black
+    // (white for ink: 0xFFFF in either byte order, so memset works for both);
     // two pixels per 32 bit store (dst is 4 byte aligned, W is even)
     SF_COUNT2(__builtin_popcountll(mask) * 8, nseg);
-    if (!mask) { memset(dst, 0, W * sizeof(uint16_t)); continue; }
+    if (!mask) { memset(dst, bg, W * sizeof(uint16_t)); continue; }
     // runs of drawn blocks: zero the gap before each, convert the run
     uint64_t m = mask;
     int xz = 0;  // first pixel not yet written
@@ -145,7 +148,7 @@ STARFIELD_HOT void Starfield::renderChunk(uint16_t* dst, int chunk, int worker) 
       m &= ~(((1ull << o) - 1ull) << z);
       const int xs = z * 8;
       const int xe = (z + o) * 8 < W ? (z + o) * 8 : W;
-      if (xs > xz) memset(dst + xz, 0, (xs - xz) * sizeof(uint16_t));
+      if (xs > xz) memset(dst + xz, bg, (xs - xz) * sizeof(uint16_t));
       xz = xe;
       uint32_t* d = (uint32_t*)(dst + xs);
       uint32_t* p = acc + 2 * xs;
@@ -156,11 +159,12 @@ STARFIELD_HOT void Starfield::renderChunk(uint16_t* dst, int chunk, int worker) 
         uint32_t r1 = (v1 & 0xFFFF) >> 4, g1 = v1 >> 20, c1 = b1 >> 4;
         r0 = r0 > 31 ? 31 : r0; g0 = g0 > 63 ? 63 : g0; c0 = c0 > 31 ? 31 : c0;
         r1 = r1 > 31 ? 31 : r1; g1 = g1 > 63 ? 63 : g1; c1 = c1 > 31 ? 31 : c1;
+        if (ink) { r0 = 31 - r0; g0 = 63 - g0; c0 = 31 - c0; r1 = 31 - r1; g1 = 63 - g1; c1 = 31 - c1; }
         *d++ = (uint32_t)rgbToPixel((r0 << 11) | (g0 << 5) | c0) |
                ((uint32_t)rgbToPixel((r1 << 11) | (g1 << 5) | c1) << 16);
       }
     }
-    if (xz < W) memset(dst + xz, 0, (W - xz) * sizeof(uint16_t));
+    if (xz < W) memset(dst + xz, bg, (W - xz) * sizeof(uint16_t));
   }
 }
 

@@ -10,12 +10,13 @@ Draws full-resolution kaleidoscope animations on a round touch screen, locked to
 Pick the board in `board_select.h` (see [Choosing a board](#choosing-a-board)).
 
 ## Themes
-**Tap the centre** of the screen to cycle through five modes: three colour themes of the kaleidoscope, reaction-diffusion, then the starfield. A tap is a short, still touch (under 0.3 s, moving less than 18 px) that starts within 72 px of the centre. The new mode grows out from the centre over the old one in a 0.6 s ring wipe. Tuning values are at the top of `tap.h`.
+**Tap the centre** of the screen to cycle through six modes: three colour themes of the kaleidoscope, reaction-diffusion, then the starfield in ink and in colour. A tap is a short, still touch (under 0.3 s, moving less than 18 px) that starts within 72 px of the centre. The new mode grows out from the centre over the old one in a 0.6 s ring wipe. Tuning values are at the top of `tap.h`.
 1. **Classic**: the original colour palettes on a light background.
 2. **Night**: the same shapes on a black background, with saturated rainbow bands whose hues slowly slide through the pattern, plus twinkling four-pointed star glitter.
 3. **Bubblegum**: blush-pink background with fills that breathe between hot pink and lavender, pastel accents (mint, sky, peach) and a pearly sheen sliding through the bands, plus twinkling pastel glitter like the night theme. The kaleidoscope's shapes are hearts (one per fold, tips pointing at the centre, the same size as the other themes' shapes) that wobble with the pattern and slowly flow outward, turning into a star in the middle.
 4. **Reaction**: a Gray-Scott reaction-diffusion simulation, with the same four-way mirror symmetry. Blobs grow, split and curl into coral, spots, mazes and worms, drawn with a soft glow, a crisp dark outline and a bright core. Every 10–15 s a new generation starts: a dark ring sweeps out from the centre, dissolving the old pattern, and a new pattern with new colours grows in behind it. Drawing with a finger leaves trails that grow into the pattern. Rubbing speeds up the generation cycle; the rim turn and the stretch don't apply in this mode.
-5. **Starfield**: hyperspace. About 420 glowing stars fly out of the depths towards you, each drawn as a streak with a soft coloured halo, a whiter core and a fading tail. Every star slowly shifts colour and pulses at its own rate, and switching to this mode launches with a short warp-speed burst. The finger is a gentle gravity well: stars bend towards it and swirl around it, and rubbing speeds the flight up a little with longer streaks. Unlike the other modes the starfield is not mirrored: it renders the whole screen. Tuning values are at the top of `starfield.h`.
+5. **Ink**: the starfield below in monochrome: the same stars and motion, drawn as grey ink streaks on a white background (light grey halos, near-black cores; `inkStrength` sets how dark).
+6. **Starfield**: hyperspace. About 420 glowing stars fly out of the depths towards you, each drawn as a streak with a soft coloured halo, a whiter core and a fading tail. Every star slowly shifts colour and pulses at its own rate, and switching to this mode launches with a short warp-speed burst. The finger is a gentle gravity well: stars bend towards it and swirl around it, and rubbing speeds the flight up a little with longer streaks. Unlike the other modes the starfield is not mirrored: it renders the whole screen. Tuning values are at the top of `starfield.h`.
 
 All the touch interactions below work the same way in the three kaleidoscope themes.
 
@@ -150,6 +151,6 @@ cd tools
 clang++ -O2 -std=c++17 preview.cpp -o /tmp/kpreview
 /tmp/kpreview 40 30 | python3 make_preview.py out/preview 30       # 40 s at 30 fps
 /tmp/kpreview 36 30 0 1 | python3 make_preview.py out/touch 30     # scripted finger (rub, taps, swipes, rim turn 21-25 s, flick 26.5 s, stretch 28-35.5 s)
-/tmp/kpreview 36 30 0 1 1 | python3 make_preview.py out/night 30   # 5th argument: theme (0 classic, 1 night, 2 bubblegum, 3 reaction, 4 starfield)
+/tmp/kpreview 36 30 0 1 1 | python3 make_preview.py out/night 30   # 5th argument: theme (0 classic, 1 night, 2 bubblegum, 3 reaction, 4 ink, 5 starfield)
 /tmp/kpreview 40 30 0 1 3 12 | python3 make_preview.py out/reaction 30  # 6th argument: reaction steps per panel refresh
 ```
