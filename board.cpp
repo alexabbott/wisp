@@ -13,6 +13,7 @@
 #include "esp_lcd_panel_ops.h"
 #include "esp_lcd_panel_rgb.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 
 namespace board {
@@ -163,17 +164,67 @@ static uint16_t* s_patch[2] = {nullptr, nullptr};  // in PSRAM
 static PatchRect s_patchRect[2] = {};              // h == 0: no patch
 static int16_t s_patchSpan[2][PATCH_MAX * 2];      // shown part of each patch row (internal RAM)
 
+// ---- streaming (see board.h): the ring's slots are carved out of the quadrant buffers
+static constexpr int SLOTS_MAX = 16;
+static constexpr int SLOT_PX = W * STREAM_LINES;
+static uint16_t* s_slot[SLOTS_MAX] = {};
+static int s_nslots = 0;
+// 0 off, 1 start requested, 2 streaming, 3 stop requested, 4 black until the next present()
+static volatile int s_streamState = 0;
+static volatile bool s_streamShow = false;           // this frame comes from the ring
+static volatile uint32_t s_frameSeq = 0, s_nextSeq = 0;
+static volatile uint32_t s_sent = 0;                 // chunks scanned out: seq < s_sent may be reused
+static volatile uint32_t s_ready[SLOTS_MAX] = {};    // seq + 1 of the finished chunk in each slot
+static SemaphoreHandle_t s_streamAck = nullptr;      // ISR -> streamStart() / streamStop()
+static SemaphoreHandle_t s_slotSem[2] = {};          // ISR -> app (per core): a slot is free
+static volatile bool s_slotWait[2] = {};
+
+// Fills bounce lines from the ring (state 2) or black. Returns true if it handled them.
+static inline bool IRAM_ATTR streamLines(uint16_t* dst, int y, int lines, BaseType_t* woken) {
+  const int st = s_streamState;
+  if (st == 0) return false;
+  if (st != 2 || !s_streamShow) { memset(dst, 0, (size_t)lines * W * 2); return true; }
+  for (int l = 0; l < lines; l++, y++, dst += W) {
+    const uint32_t seq = s_frameSeq + (uint32_t)(y / STREAM_LINES);
+    const int slot = seq % s_nslots;
+    if (s_ready[slot] == seq + 1) memcpy(dst, s_slot[slot] + (y % STREAM_LINES) * W, W * 2);
+    else                          memset(dst, 0, W * 2);  // late: black line
+    if (y % STREAM_LINES == STREAM_LINES - 1 || y == H - 1) {  // done with this chunk
+      s_sent = seq + 1;
+      for (int c = 0; c < 2; c++)
+        if (s_slotWait[c]) { s_slotWait[c] = false; xSemaphoreGiveFromISR(s_slotSem[c], woken); }
+    }
+  }
+  return true;
+}
+
 static bool IRAM_ATTR onBounceEmpty(esp_lcd_panel_handle_t, void* bounceBuf, int posPx, int lenBytes, void*) {
   BaseType_t woken = pdFALSE;
   if (posPx == 0) {  // start of a new frame: latch the newest finished buffer
     s_refresh = s_refresh + 1;
+    const int st = s_streamState;
+    if (st == 1) {
+      s_nextSeq = 0;
+      s_streamState = 2;
+      xSemaphoreGiveFromISR(s_streamAck, &woken);
+    } else if (st == 3) {
+      s_streamState = 4;
+      xSemaphoreGiveFromISR(s_streamAck, &woken);
+    }
+    if (s_streamState == 2) {  // show the next frame if it has begun to arrive, else black
+      const uint32_t seq = s_nextSeq;
+      s_streamShow = s_ready[seq % s_nslots] == seq + 1;
+      if (s_streamShow) { s_frameSeq = seq; s_nextSeq = seq + STREAM_CHUNKS; }
+    }
     int p = s_pending;
-    if (p >= 0) {
+    if (p >= 0 && (s_streamState == 0 || s_streamState == 4)) {
+      s_streamState = 0;
       s_front = p;
       s_pending = -1;
       if (s_presentTask) vTaskNotifyGiveFromISR(s_presentTask, &woken);
     }
   }
+  if (streamLines((uint16_t*)bounceBuf, posPx / W, lenBytes / (W * 2), &woken)) return woken == pdTRUE;
   const uint16_t* q = s_quad[s_front];
   const PatchRect pr = s_patchRect[s_front];
   const uint16_t* patch = s_patch[s_front];
@@ -242,6 +293,54 @@ void present() {
 
 float transferMs() { return 0.f; }  // RGB panel scans out continuously
 
+bool streamStart() {
+  if (s_nslots < 3 || s_streamState != 0) return false;
+  for (int i = 0; i < SLOTS_MAX; i++) s_ready[i] = 0;
+  s_sent = 0;
+  s_streamShow = false;
+  xSemaphoreTake(s_streamAck, 0);
+  s_streamState = 1;
+  if (xSemaphoreTake(s_streamAck, pdMS_TO_TICKS(200)) != pdTRUE) { s_streamState = 0; return false; }
+  return true;
+}
+
+void streamStop() {
+  const int st = s_streamState;
+  if (st != 1 && st != 2) return;
+  xSemaphoreTake(s_streamAck, 0);
+  s_streamState = 3;
+  xSemaphoreTake(s_streamAck, pdMS_TO_TICKS(200));  // now black until the next present()
+  const size_t qbytes = QW * QW * sizeof(uint16_t);
+  for (int i = 0; i < 2; i++) memset(s_quad[i], 0, qbytes);
+}
+
+uint16_t* streamAcquire(uint32_t seq) {
+  if (s_streamState != 2) return nullptr;
+  const int c = xPortGetCoreID() & 1;
+  while ((uint32_t)(seq - s_sent) >= (uint32_t)s_nslots) {
+    if (s_streamState != 2) return nullptr;
+    s_slotWait[c] = true;
+    __sync_synchronize();
+    if ((uint32_t)(seq - s_sent) < (uint32_t)s_nslots) { s_slotWait[c] = false; break; }
+    xSemaphoreTake(s_slotSem[c], pdMS_TO_TICKS(20));
+  }
+  return s_slot[seq % s_nslots];
+}
+
+void* streamScratch(size_t& bytes) {
+  const size_t qbytes = QW * QW * sizeof(uint16_t);
+  const size_t used = (size_t)(s_nslots / 2) * SLOT_PX * 2;  // slots in the second buffer
+  bytes = 0;
+  if (s_streamState != 2 || s_nslots < 2 || used >= qbytes) return nullptr;
+  bytes = qbytes - used;
+  return (uint8_t*)s_quad[1] + used;
+}
+
+void streamRelease(uint32_t seq) {
+  __sync_synchronize();  // pixels before the flag
+  s_ready[seq % s_nslots] = seq + 1;
+}
+
 void setBacklight(uint8_t percent) {
   if (percent > 100) percent = 100;
   ledcWrite(PIN_BL, (uint32_t)percent * 1023 / 100);
@@ -259,6 +358,11 @@ bool begin(uint8_t backlightPercent) {
     if (!s_quad[i]) return false;
     memset(s_quad[i], 0, qbytes);
   }
+  for (int i = 0; i < 2; i++)  // streaming ring slots
+    for (size_t off = 0; off + SLOT_PX * 2 <= qbytes && s_nslots < SLOTS_MAX; off += SLOT_PX * 2)
+      s_slot[s_nslots++] = (uint16_t*)((uint8_t*)s_quad[i] + off);
+  s_streamAck = xSemaphoreCreateBinary();
+  for (int c = 0; c < 2; c++) s_slotSem[c] = xSemaphoreCreateBinary();
 
   // Overlay patches (only read for a small part of each frame, so PSRAM is fine)
   for (int i = 0; i < 2; i++) {

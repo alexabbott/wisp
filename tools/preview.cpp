@@ -5,9 +5,13 @@
 // does, applies the round display mask, and writes raw RGB24 frames to stdout.
 //
 // Build:  clang++ -O2 -std=c++17 -I.. preview.cpp -o preview
-// Usage:  ./preview <seconds> <fps> [start_time] [touch] [theme] > frames.rgb
+// Usage:  ./preview <seconds> <fps> [start_time] [touch] [theme] [steps] > frames.rgb
 //         theme = 0 classic (default), 1 night (black, rainbow, glitter),
-//                 2 bubblegum (pink/purple/pastel, heart-shaped pattern, glitter)
+//                 2 bubblegum (pink/purple/pastel, heart-shaped pattern, glitter),
+//                 3 reaction-diffusion (touch paints instead of stretching)
+//                 4 starfield (full frames; scripted tilt, see fakeTilt)
+//         steps = reaction-diffusion steps per display refresh (default 12;
+//                 the firmware adapts it to the time left in each frame)
 //         touch = 1 simulates a finger rubbing / tapping (see fakeFinger) and
 //         draws a translucent dot where it is.
 #include <stdio.h>
@@ -20,6 +24,10 @@
 #include "../spin.h"
 #include "../stretch.h"
 #include "../stretch.cpp"
+#include "../reaction.h"
+#include "../reaction.cpp"
+#include "../starfield.h"
+#include "../starfield.cpp"
 #include <math.h>
 
 static kaleido::Renderer R;
@@ -27,6 +35,17 @@ static kaleido::Stir     S;
 static kaleido::Spin     W;
 static kaleido::Stretch  T;
 static kaleido::StretchWarp X;
+static kaleido::Reaction R2;  // reaction-diffusion mode (theme 3)
+static kaleido::Starfield SF; // starfield (theme 4)
+
+// Scripted tilt for the starfield (gravity along screen x / y, in g):
+// flat 0-4 s, tilted right 4-9 s, down-left 9-13 s, slowly circling 13-20 s, flat after.
+static void fakeTilt(double t, float& gx, float& gy) {
+  gx = gy = 0.f;
+  if (t >= 4 && t < 9) { gx = 0.5f; }
+  else if (t >= 9 && t < 13) { gx = -0.35f; gy = 0.35f; }
+  else if (t >= 13 && t < 20) { gx = 0.45f * cos((t - 13) * 1.2); gy = 0.45f * sin((t - 13) * 1.2); }
+}
 
 // Scripted finger: idle 0-3 s, rub back and forth 3-8 s, rest still 10-12 s,
 // quick taps at 14, 14.6, 15.2 s, fast swipes 17-20 s, drag around the rim
@@ -79,8 +98,64 @@ int main(int argc, char** argv) {
   float fps     = argc > 2 ? atof(argv[2]) : 30.f;
   float t0      = argc > 3 ? atof(argv[3]) : 0.f;
   bool  touch   = argc > 4 && atoi(argv[4]) != 0;
-  int   theme   = argc > 5 ? atoi(argv[5]) : 0;  // 0 classic, 1 night, 2 bubblegum
+  int   theme   = argc > 5 ? atoi(argv[5]) : 0;  // 0 classic, 1 night, 2 bubblegum, 3 reaction
+  int   steps   = argc > 6 ? atoi(argv[6]) : 12;
   if (!R.begin(malloc)) return 1;
+  if (theme == 4) {  // starfield: full frames, rendered directly (no mirroring)
+    if (!SF.begin(malloc)) return 1;
+    SF.reset(7);
+    std::vector<uint16_t> full(480 * 480, 0);
+    std::vector<uint8_t> frame(480 * 480 * 3);
+    int n = (int)(seconds * fps);
+    double renderMs = 0;
+    float fx = 0, fy = 0;
+    bool down = false;
+    for (int f = 0; f < n; f++) {
+      const double tt = t0 + (f + 1.0) / fps;
+      if (touch) {
+        const int sub = 4;
+        for (int k = 0; k < sub; k++) {
+          down = fakeFinger(t0 + (f + (k + 1.0) / sub) / fps, fx, fy);
+          S.touch((float)(1.0 / fps / sub), down, fx, fy, false);
+        }
+        S.advance(1.0 / fps);
+      }
+      float gx, gy;
+      fakeTilt(tt, gx, gy);
+      auto a = std::chrono::high_resolution_clock::now();
+      SF.prepare((float)(1.0 / fps), (float)tt, gx, gy, down, fx, fy, touch ? S.energy() : 0.f);
+      for (int c = 0; c < kaleido::Starfield::CHUNKS; c++) SF.renderChunk(full.data() + c * kaleido::Starfield::LINES * 480, c, c & 1);
+      auto b = std::chrono::high_resolution_clock::now();
+      renderMs += std::chrono::duration<double, std::milli>(b - a).count();
+      for (int i = 0; i < 480 * 480; i++) {
+        const uint16_t c = full[i];
+        uint8_t* p = &frame[i * 3];
+        p[0] = ((c >> 11) & 31) * 255 / 31;
+        p[1] = ((c >> 5) & 63) * 255 / 63;
+        p[2] = (c & 31) * 255 / 31;
+      }
+      if (touch && down) {  // finger ring
+        for (int y = (int)fy - 30; y <= (int)fy + 30; y++)
+          for (int x = (int)fx - 30; x <= (int)fx + 30; x++) {
+            if (x < 0 || y < 0 || x >= 480 || y >= 480) continue;
+            const float d2 = (x - fx) * (x - fx) + (y - fy) * (y - fy);
+            if (d2 > 30 * 30 || d2 < 27 * 27) continue;
+            uint8_t* p = &frame[(y * 480 + x) * 3];
+            p[0] = 255; p[1] = 120; p[2] = 120;
+          }
+      }
+      fwrite(frame.data(), 1, frame.size(), stdout);
+    }
+    fprintf(stderr, "frames=%d avg host render=%.3f ms\n", n, renderMs / n);
+    return 0;
+  }
+  const bool rd = theme == 3;
+  if (rd) {
+    if (!R2.begin(malloc)) return 1;
+  }
+  const double refresh = 58.5;  // LCD panel refresh (Hz)
+  double stepDebt = 0;
+  float lastFx = -1, lastFy = -1;
 
   std::vector<uint16_t> quad(240 * 240, 0);
   std::vector<uint8_t> frame(480 * 480 * 3);
@@ -112,9 +187,28 @@ int main(int argc, char** argv) {
       R.prepareShape(t0 + f / fps);
       R.preparePalette(t0 + f / fps, theme);
     }
-    for (int y = 0; y < 240; y++) R.renderRow(quad.data(), y, theme);
+    if (rd) {
+      const double tt = touch ? S.shapeTime() : t0 + f / fps;
+      R2.prepare(tt, 1.f / fps);
+      if (touch && down) {
+        if (lastFx < 0) { lastFx = fx; lastFy = fy; }
+        R2.paint(lastFx, lastFy, fx, fy);
+        lastFx = fx; lastFy = fy;
+      } else {
+        lastFx = lastFy = -1;
+      }
+      stepDebt += steps * refresh / fps;
+      for (; stepDebt >= 1.0; stepDebt -= 1.0) {
+        R2.beginStep();
+        for (int b = 0; b < kaleido::Reaction::NBANDS; b++) R2.stepBand(b, 0);
+      }
+      R2.preparePalette();
+      for (int y = 0; y < 240; y++) R2.renderRowRange(quad.data(), y, 0, R.rowLength(y));
+    } else {
+      for (int y = 0; y < 240; y++) R.renderRow(quad.data(), y, theme);
+    }
     bool stretching = false;
-    if (touch) {
+    if (touch && !rd) {
       float px, py;
       T.pull(px, py);
       float along, across;

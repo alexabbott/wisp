@@ -66,6 +66,41 @@ void setBacklight(uint8_t percent);
 // out continuously).
 float transferMs();
 
+// ---- streaming: full screen, unmirrored (racing the display) ----
+// Instead of a mirrored quadrant, the app renders full screen lines in chunks
+// of STREAM_LINES, just ahead of the display. The chunks live in a ring that
+// reuses the quadrant buffers' memory (no full frame buffer: PSRAM is too slow
+// to write and read a whole frame 60 times a second), so in this mode the
+// quadrant buffers, patches and present() are not used.
+// Chunk sequence numbers run on from 0 after streamStart(): frame f, chunk n
+// (lines n*STREAM_LINES ...) is seq = f * STREAM_CHUNKS + n. Every frame must
+// be rendered completely, in order (several renderers may work on a frame's
+// chunks at once).
+static constexpr int STREAM_LINES  = 16;
+static constexpr int STREAM_CHUNKS = (H + STREAM_LINES - 1) / STREAM_LINES;
+// Switches to streaming. Call instead of a present(), after the last one.
+// (The first frames may show black while the ring fills.)
+bool streamStart();
+// Back to the quadrant buffers: returns once the display has stopped reading
+// the ring and the quadrant buffers are cleared to black. Call after the last
+// chunk of a frame has been released; then render and present() as usual.
+void streamStop();
+// Waits until chunk seq may be written; returns its pixels (stride W, RGB565
+// in the board's pixel order), or nullptr if streaming isn't running.
+uint16_t* streamAcquire(uint32_t seq);
+// Marks chunk seq as finished.
+void streamRelease(uint32_t seq);
+// Internal RAM the ring doesn't use (the quadrant buffers' leftover), free for
+// the app while streaming. Sets bytes (0 if there's none).
+void* streamScratch(size_t& bytes);
+
+// ---- tilt (QMI8658 accelerometer) ----
+// Call after touchBegin() (same I2C bus). Returns false if there's no IMU.
+bool imuBegin();
+// Latest acceleration in g, in the IMU's own axes. ~0.3 ms (I2C), so call it
+// from the touch task.
+bool imuRead(float& ax, float& ay, float& az);
+
 // ---- touch (single point; CST820 on the LCD, CST9217 on the AMOLED) ----
 // Call after begin(). Returns false if the controller doesn't answer.
 bool touchBegin();

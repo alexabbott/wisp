@@ -26,6 +26,7 @@
 #include "driver/gpio.h"
 #include "driver/spi_master.h"
 #include "esp_heap_caps.h"
+#include "esp_memory_utils.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -351,18 +352,163 @@ static void waitForSafeStart() {
 
 static volatile uint32_t s_xferAccumUs = 0, s_xferFrames = 0;
 
+static inline void updateXferStats(int64_t dt) {
+  // keep a slowly decaying maximum of the transfer time
+  s_xferUs = dt + 300 > s_xferUs ? dt + 300 : s_xferUs - (s_xferUs - dt - 300) / 32;
+  s_xferAccumUs = s_xferAccumUs + (uint32_t)dt;
+  s_xferFrames = s_xferFrames + 1;
+}
+
+// ---------------------------------------------------------------- streaming (see board.h)
+// The ring's slots are carved out of the two quadrant buffers (internal, DMA
+// capable). The transfer task sends each slot straight from where the app
+// rendered it: no line assembly, so streaming costs core 0 almost nothing.
+static constexpr int SLOTS_MAX = 16;
+static uint16_t* s_slot[SLOTS_MAX] = {};
+static int s_nslots = 0;
+static size_t s_qbytes = 0;
+static volatile bool s_stream = false, s_streamStop = false;
+static volatile uint32_t s_sent = 0;                // chunks sent: seq < s_sent may be reused
+static volatile uint32_t s_ready[SLOTS_MAX] = {};    // seq + 1 of the finished chunk in each slot
+static volatile uint32_t s_waitSeq = 0xFFFFFFFFu;    // chunk the transfer task waits for
+static SemaphoreHandle_t s_chunkSem = nullptr;       // app -> transfer task: s_waitSeq is ready
+static SemaphoreHandle_t s_slotSem[2] = {};          // transfer task -> app (per core): slot free
+static volatile bool s_slotWait[2] = {};
+
+static inline void wakeProducers() {
+  for (int c = 0; c < 2; c++)
+    if (s_slotWait[c]) { s_slotWait[c] = false; xSemaphoreGive(s_slotSem[c]); }
+}
+// Waits until chunk seq is ready; false if streaming should stop.
+static bool waitChunk(uint32_t seq) {
+  volatile uint32_t* r = &s_ready[seq % s_nslots];
+  while (*r != seq + 1) {
+    if (s_streamStop) return false;
+    s_waitSeq = seq;
+    __sync_synchronize();
+    if (*r == seq + 1) break;
+    xSemaphoreTake(s_chunkSem, pdMS_TO_TICKS(20));
+  }
+  s_waitSeq = 0xFFFFFFFFu;
+  return true;
+}
+
+static void runStream() {
+  uint32_t seq = 0;  // first chunk of the next frame
+  for (;;) {
+    if (!waitChunk(seq)) return;
+    // one frame per refresh, started where it can't show a seam
+    while (s_refresh == s_lastPresentRefresh) {
+      if (xSemaphoreTake(s_refreshSem, pdMS_TO_TICKS(50)) != pdTRUE) break;
+    }
+    s_lastPresentRefresh = s_refresh;
+    waitForSafeStart();
+    const int64_t t0 = esp_timer_get_time();
+    int inflight = 0;
+    bool stop = false;
+    auto retire = [&](TickType_t wait) {
+      spi_transaction_t* done;
+      if (spi_device_get_trans_result(s_dev, &done, wait) != ESP_OK) return false;
+      inflight--;
+      s_sent = s_sent + 1;
+      wakeProducers();
+      return true;
+    };
+    csLow();
+    for (int n = 0; n < STREAM_CHUNKS; n++) {
+      const uint32_t q = seq + n;
+      // while the chunk isn't ready, hand finished slots back to the app
+      while (s_ready[q % s_nslots] != q + 1 && inflight && retire(0)) {}
+      if (inflight == NBUF) retire(portMAX_DELAY);
+      if (!waitChunk(q)) { stop = true; break; }
+      const int y = n * STREAM_LINES;
+      const int lines = (H - y < STREAM_LINES) ? (H - y) : STREAM_LINES;
+      spi_transaction_ext_t& t = s_trans[n % NBUF];
+      memset(&t, 0, sizeof(t));
+      if (n == 0) {
+        t.base.flags = SPI_TRANS_MODE_QIO;
+        t.base.cmd = 0x32;
+        t.base.addr = 0x002C00;
+      } else {
+        t.base.flags = SPI_TRANS_MODE_QIO | SPI_TRANS_VARIABLE_CMD | SPI_TRANS_VARIABLE_ADDR | SPI_TRANS_VARIABLE_DUMMY;
+      }
+      t.base.tx_buffer = s_slot[q % s_nslots];
+      t.base.length = lines * W * 16;
+      spi_device_queue_trans(s_dev, &t.base, portMAX_DELAY);
+      inflight++;
+    }
+    while (inflight) retire(portMAX_DELAY);
+    csHigh();
+    if (stop) return;
+    updateXferStats(esp_timer_get_time() - t0);
+    seq += STREAM_CHUNKS;
+  }
+}
+
+bool streamStart() {
+  if (s_nslots < 3 || s_stream) return false;
+  if (xSemaphoreTake(s_idle, pdMS_TO_TICKS(200)) != pdTRUE) return false;  // last frame sent
+  for (int i = 0; i < SLOTS_MAX; i++) s_ready[i] = 0;
+  s_sent = 0;
+  s_waitSeq = 0xFFFFFFFFu;
+  s_streamStop = false;
+  s_stream = true;
+  xSemaphoreGive(s_frameReady);
+  return true;
+}
+
+void streamStop() {
+  if (!s_stream) return;
+  s_streamStop = true;
+  xSemaphoreGive(s_chunkSem);
+  xSemaphoreTake(s_idle, portMAX_DELAY);
+  s_stream = false;
+  for (int i = 0; i < 2; i++) memset(s_quad[i], 0, s_qbytes);  // the pads must be black again
+  xSemaphoreGive(s_idle);
+}
+
+uint16_t* streamAcquire(uint32_t seq) {
+  if (!s_stream) return nullptr;
+  const int c = xPortGetCoreID() & 1;
+  while ((uint32_t)(seq - s_sent) >= (uint32_t)s_nslots) {
+    if (s_streamStop) return nullptr;
+    s_slotWait[c] = true;
+    __sync_synchronize();
+    if ((uint32_t)(seq - s_sent) < (uint32_t)s_nslots) { s_slotWait[c] = false; break; }
+    xSemaphoreTake(s_slotSem[c], pdMS_TO_TICKS(20));
+  }
+  return s_slot[seq % s_nslots];
+}
+
+void* streamScratch(size_t& bytes) {
+  const size_t used = (size_t)(s_nslots / 2) * CHUNK_BYTES;  // slots in the second buffer
+  bytes = 0;
+  if (!s_stream || s_nslots < 2 || used >= s_qbytes) return nullptr;
+  bytes = s_qbytes - used;
+  return (uint8_t*)s_quad[1] + used;
+}
+
+void streamRelease(uint32_t seq) {
+  __sync_synchronize();  // pixels before the flag
+  s_ready[seq % s_nslots] = seq + 1;
+  __sync_synchronize();
+  if (s_waitSeq == seq) xSemaphoreGive(s_chunkSem);
+}
+
 static void xferTask(void*) {
   for (;;) {
     xSemaphoreTake(s_frameReady, portMAX_DELAY);
+    if (s_stream) {  // streamStart(): stream until streamStop()
+      runStream();
+      xSemaphoreGive(s_idle);
+      continue;
+    }
     waitForSafeStart();
     const int64_t t0 = esp_timer_get_time();
     sendFrame(s_sending);
     const int64_t dt = esp_timer_get_time() - t0;
     xSemaphoreGive(s_idle);
-    // keep a slowly decaying maximum of the transfer time
-    s_xferUs = dt + 300 > s_xferUs ? dt + 300 : s_xferUs - (s_xferUs - dt - 300) / 32;
-    s_xferAccumUs = s_xferAccumUs + (uint32_t)dt;
-    s_xferFrames = s_xferFrames + 1;
+    updateXferStats(dt);
   }
 }
 
@@ -428,6 +574,18 @@ bool begin(uint8_t backlightPercent) {
     if (!s_quad[i]) return false;
     memset(s_quad[i], 0, qbytes);
   }
+  // streaming ring: whole chunks out of each quadrant buffer (if DMA can read it)
+  s_qbytes = qbytes;
+  s_nslots = 0;
+  for (int i = 0; i < 2; i++) {
+    if (!esp_ptr_dma_capable(s_quad[i])) continue;
+    for (size_t off = 0; off + CHUNK_BYTES <= qbytes && s_nslots < SLOTS_MAX; off += CHUNK_BYTES)
+      s_slot[s_nslots++] = (uint16_t*)((uint8_t*)s_quad[i] + off);
+  }
+  static_assert(STREAM_LINES == CHUNK_LINES, "stream chunks are DMA transfers");
+  s_chunkSem = xSemaphoreCreateBinary();
+  for (int c = 0; c < 2; c++) s_slotSem[c] = xSemaphoreCreateBinary();
+  Serial.printf("[board] stream ring: %d chunks\n", s_nslots);
   for (int i = 0; i < NBUF; i++) {
     s_line[i] = (uint32_t*)heap_caps_aligned_alloc(4, CHUNK_BYTES, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
     if (!s_line[i]) return false;
